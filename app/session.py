@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 
-from . import compiler, ledger
+from . import compiler, ledger, persist
 from .keywords import MONEY_IN, MONEY_OUT
 from .validate import parse_ts, validate
 
@@ -11,6 +11,7 @@ log = logging.getLogger("nightwatch.session")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 FORCE_AFTER_S = 6.5   # a waiting request forces give-up of missing seqs so it answers in < 8 s
 ANSWER_LIMIT_S = 7.6
+LATE_FILL_ROUNDS = 3  # extra compile budgets for rules that failed
 CLEANUP_AFTER_S = 600  # NW-47: free per-night working state 10 min after SESSION_END
 
 sessions = {}
@@ -49,6 +50,7 @@ class Session:
         self.fraud_payees = set()
         self._drain_task = None
         self._gap_task = None
+        self._fill_task = None
 
     # --- arrival ---------------------------------------------------------------------------
     async def submit(self, seq, key, ev):
@@ -97,6 +99,7 @@ class Session:
                 log.exception("processing failed seq=%s", seq)
                 status, body = 200, dumps(ACK)
             self.stored[seq] = (key, status, body)
+            persist.record(self.sid, seq, ev)
             del self.buffer[seq]
             self.next_seq = seq + 1
             if not fut.done():
@@ -141,6 +144,7 @@ class Session:
                 self.ruleset, failed = await compiler.compile_ruleset(ev["config"]["rules"])
                 if failed:
                     log.warning("session %s: %d rule(s) failed to compile", self.sid, failed)
+                    self._late_fill(ev["config"]["rules"], len(self.ruleset["rules"]))
                 return ACK
             if typ == "RULES_UPDATE":
                 new, failed = await compiler.compile_ruleset(ev["rules"])
@@ -148,6 +152,8 @@ class Session:
                     log.warning("session %s: update failed to compile, keeping previous rules", self.sid)
                 else:
                     self.ruleset = new
+                if failed:
+                    self._late_fill(ev["rules"], len(new["rules"]) if self.ruleset is new else 0)
                 return ACK
             if typ in MONEY_IN or typ in MONEY_OUT:
                 return ledger.money_event(self, ev, seq, t)
@@ -161,9 +167,32 @@ class Session:
             self.by_seq[seq] = ev
 
 
+    def _late_fill(self, raw, have):
+        """Keep compiling rules that missed the budget; once they compile, swap the fuller ruleset in,
+        unless a newer RULES_UPDATE replaced it meanwhile. Events in between used the partial rules."""
+        target = self.ruleset
+        if self._fill_task is not None:
+            self._fill_task.cancel()  # a newer ruleset supersedes the old fill
+
+        async def fill():
+            nonlocal target, have
+            for _ in range(LATE_FILL_ROUNDS):
+                new, failed = await compiler.compile_ruleset(raw)
+                if self.ruleset is not target:
+                    return
+                if len(new["rules"]) > have:
+                    self.ruleset = target = new
+                    have = len(new["rules"])
+                    log.info("session %s: late compile added rules", self.sid)
+                if not failed:
+                    return
+        self._fill_task = asyncio.ensure_future(fill())
+
     def _free(self):
         """Drop working state; `stored` and accounts stay so late duplicates still replay."""
         self._cancel_gap()
+        if self._fill_task is not None:
+            self._fill_task.cancel()
         self.buffer, self.history, self.by_seq, self.holds = {}, [], {}, {}
 
 
@@ -176,4 +205,5 @@ async def handle(ev):
     if sid not in sessions:  # only SESSION_START passes validation without a session
         # no await between the check and the insert, so concurrent starts create one session
         sessions[sid] = Session(sid, ev["config"])
+        persist.record(sid, 0, ev)
     return await sessions[sid].submit(ev["seq"], payload_key(ev), ev)

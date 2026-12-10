@@ -21,7 +21,9 @@ cp .env.example .env   # set LLM_API_KEY (DeepSeek, OpenAI-compatible)
 ```bash
 .venv/bin/python -m pytest -q              # offline: API gates P1-P9, operators, features, validator
 .venv/bin/python -m pytest -q -m live      # live LLM compile goldens (needs LLM_API_KEY)
-.venv/bin/python tests/runner.py --night tests/fixtures/night_0.json   # against a running server
+.venv/bin/python tests/runner.py --night tests/fixtures/night_0.json            # against a running server
+.venv/bin/python tests/runner.py --night tests/fixtures/night_integration.json  # NW-50: live compile, verdicts, freeze, INTERNAL, capacity
+PYTHONPATH=. .venv/bin/python tests/load.py --url http://localhost:8000          # 5 sessions: rush, out-of-order, duplicates
 ```
 
 ## Layout
@@ -35,8 +37,10 @@ cp .env.example .env   # set LLM_API_KEY (DeepSeek, OpenAI-compatible)
 | `app/rules.py` | Operators, rule order, combine, facts echo |
 | `app/features.py` | `event.*` paths, built-in facts, all `f.*` features |
 | `app/keywords.py` | Single keyword table (feeds both the engine and the LLM prompt) |
-| `app/compiler.py` | LLM rule compiler, validator, cache (`fixtures/compiled.json` seed) |
+| `app/compiler.py` | LLM rule compiler (hedged calls, 5 s cap, late fill), validator, cache (`fixtures/compiled.json` seed) |
+| `app/persist.py` | SQLite event log (`NW_DB`, default `data/nightwatch.db`), replayed at boot so a restart keeps every night |
 
 ## Deploy
 
 `Dockerfile` runs one uvicorn worker on `$PORT`. Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, `LLM_MODEL`) as host secrets; never commit `.env`.
+Mount a persistent volume at `/srv/data` so the event log and compile cache survive restarts and redeploys.

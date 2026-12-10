@@ -628,3 +628,75 @@ def test_fuzz_never_500():
         return out
     out = run(go)
     assert all(s in (200, 400, 409) and isinstance(b, dict) for s, b in out)
+
+
+# --- NW-49 persistence: a restart rebuilds every night from the event log ------------------------
+
+def test_restart_replays_event_log():
+    from app import persist
+    from app import session as S
+    hold = rule("T-persist", {"fact": "event.amount", "op": "gte", "value": 15000}, "HOLD", rid="R-P")
+    n = Night(rules=[hold])
+    e2, e3 = n.transfer(1, 15000), n.login(2, False)
+
+    async def before(c):
+        await post(c, n.start)
+        return await post(c, e2), await post(c, e3)
+    r2, _ = run(before)
+    stored = dict(S.sessions[n.sid].stored)
+
+    S.sessions.clear()  # simulate a process restart
+    asyncio.run(persist.replay())
+    assert S.sessions[n.sid].stored == stored and S.sessions[n.sid].next_seq == 4
+
+    async def after(c):
+        dup = await post(c, e2)
+        verdict = await post(c, n.ev("ANALYST_VERDICT", 3, ref_seq=2, verdict="FRAUD"))
+        nxt = await post(c, n.transfer(4, 1000))
+        return dup, verdict, nxt
+    dup, verdict, (_, b) = run(after)
+    assert dup == r2 and verdict == (200, ACK)
+    assert b["balance_after"] == 79000  # hold rebuilt, released by FRAUD, then 1000 out
+
+
+def test_late_fill_adds_rule_after_llm_recovers(monkeypatch):
+    from app import compiler as comp
+    calls = {"n": 0}
+
+    async def flaky_llm(text, timeout):
+        calls["n"] += 1
+        if calls["n"] <= 3:  # the whole first budget fails
+            raise RuntimeError("down")
+        return {"when": {"fact": "event.amount", "op": "gte", "value": 1},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
+    monkeypatch.setattr(comp, "_llm", flaky_llm)
+    monkeypatch.setattr(comp, "COMPILE_BUDGET_S", 0.8)  # above the 0.5 s minimum a call needs
+    late = {"id": "R-LATE", "priority": 1, "enabled": True, "text": "late rule: amount at least 1 Taka"}
+    n = Night(rules=[late])
+
+    async def go(c):
+        await post(c, n.start)
+        first = await post(c, n.transfer(1, 100))     # rule not compiled yet
+        await asyncio.sleep(0.4)
+        return first, await post(c, n.transfer(2, 100))
+    (_, first), (_, second) = run(go)
+    assert first["matched_rules"] == [] and second["matched_rules"] == ["R-LATE"]
+
+
+def test_hedge_beats_slow_call(monkeypatch):
+    from app import compiler as comp
+    calls = {"n": 0}
+
+    async def llm(text, timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            await asyncio.sleep(30)  # first call hangs
+        return {"when": {"fact": "event.amount", "op": "gte", "value": 2},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
+    monkeypatch.setattr(comp, "_llm", llm)
+    monkeypatch.setattr(comp, "HEDGE_AFTER_S", 0.1)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        return await comp.compile_text("hedge rule 2", loop.time() + 3)
+    assert asyncio.run(go())["when"]["value"] == 2 and calls["n"] == 2

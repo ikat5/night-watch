@@ -8,7 +8,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 os.environ["LLM_DISABLE"] = "1"
-os.environ["COMPILE_CACHE"] = os.path.join(tempfile.mkdtemp(prefix="nw-test-"), "cache.json")
+_TMP = tempfile.mkdtemp(prefix="nw-test-")
+os.environ["COMPILE_CACHE"] = os.path.join(_TMP, "cache.json")
+os.environ["NW_DB"] = os.path.join(_TMP, "log.db")
 
 import httpx  # noqa: E402
 

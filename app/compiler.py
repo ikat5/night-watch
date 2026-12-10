@@ -19,8 +19,10 @@ from .validate import AGE_BANDS, ENTRY_MODES, RAILS, SEGMENTS, VERDICTS
 log = logging.getLogger("nightwatch.compiler")
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures" / "compiled.json"
-COMPILE_BUDGET_S = 6.0  # leaves headroom under the 8 s request limit
+COMPILE_BUDGET_S = 5.0  # a request queued behind a compile still answers well under 8 s
 MAX_DEPTH = 8
+HEDGE_AFTER_S = 1.5  # DeepSeek usually answers in 1-2 s; a slower call gets a parallel twin
+MAX_CALLS = 3
 ENUM_VALUES = set().union(RAILS, SEGMENTS, AGE_BANDS, ENTRY_MODES, VERDICTS, EVENT_TYPES)
 
 _cache = {}
@@ -232,21 +234,44 @@ async def _llm(text, timeout):
     return json.loads(r.json()["choices"][0]["message"]["content"])
 
 
+async def _attempt(text, timeout):
+    return normalize(await _llm(text, timeout), text)
+
+
 async def _compile_one(text, deadline):
+    """Up to 3 LLM calls inside the deadline: a hedge call starts when one is slow, a retry when one fails."""
     loop = asyncio.get_running_loop()
-    last = None
-    for attempt in range(2):
+    pending, last, launched = set(), None, 0
+
+    def launch():
+        nonlocal launched
         remaining = deadline - loop.time()
-        if remaining < (0.5 if attempt == 0 else 2.0):
-            break
-        try:
-            rule = normalize(await _llm(text, remaining), text)
-            _cache[text] = rule
-            _persist()
-            return rule
-        except Exception as e:  # network, JSON or validation failure: retry once
-            last = e
-            log.warning("compile attempt %d failed: %s", attempt + 1, type(e).__name__)
+        if launched >= MAX_CALLS or remaining < 0.5:
+            return
+        pending.add(asyncio.ensure_future(_attempt(text, remaining)))
+        launched += 1
+
+    launch()
+    try:
+        while pending:
+            done, _ = await asyncio.wait(pending, timeout=HEDGE_AFTER_S,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:  # slow call: hedge with a parallel one
+                launch()
+                continue
+            for t in done:
+                pending.discard(t)
+                if t.exception() is None:
+                    _cache[text] = t.result()
+                    _persist()
+                    return t.result()
+                last = t.exception()
+                log.warning("compile call failed: %s", type(last).__name__)
+            if not pending:  # every call so far failed fast: retry
+                launch()
+    finally:
+        for t in pending:
+            t.cancel()
     raise CompileError(str(last))
 
 

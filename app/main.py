@@ -20,6 +20,9 @@ def _load_dotenv():
 
 _load_dotenv()
 
+from contextlib import asynccontextmanager  # noqa: E402
+
+from . import persist  # noqa: E402
 from .session import err, handle  # noqa: E402  (env must be loaded first)
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -28,7 +31,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("nightwatch")
 MAX_BODY = 1_000_000
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    await persist.replay()  # NW-49: rebuild every night from the event log before serving
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 def _json(status, body):
