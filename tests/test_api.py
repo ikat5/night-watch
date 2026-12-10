@@ -282,7 +282,7 @@ def test_default_hold_reserves():
 
 
 def test_rush_is_deterministic():
-    for _ in range(3):
+    for _ in range(10):
         n = Night()
 
         async def go(c):
@@ -700,3 +700,19 @@ def test_hedge_beats_slow_call(monkeypatch):
         loop = asyncio.get_running_loop()
         return await comp.compile_text("hedge rule 2", loop.time() + 3)
     assert asyncio.run(go())["when"]["value"] == 2 and calls["n"] == 2
+
+
+def test_gap_in_one_session_does_not_block_another():
+    a, b = Night(gap_ms=1000), Night(gap_ms=1000)
+
+    async def go(c):
+        await asyncio.gather(post(c, a.start), post(c, b.start))
+        a.transfer(1, 1)                        # a: seq 2 never sent
+        blocked = asyncio.ensure_future(post(c, a.transfer(2, 100)))
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        rb = await post(c, b.transfer(1, 100))   # b answers at once
+        fast = loop.time() - t0
+        return rb, fast, await blocked
+    rb, fast, ra = run(go)
+    assert rb[1]["balance_after"] == 79900 and fast < 0.3 and ra[0] == 200
