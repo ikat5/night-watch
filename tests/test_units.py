@@ -329,3 +329,51 @@ def test_builtins_missing_cases():
     for f in ("account.balance", "txn.hour", "txn.geo_is_home", "txn.amount_pct_of_monthly_avg",
               "counterparty.is_new"):
         assert r(f) is None                                   # money-out events only
+
+
+def test_compile_one_launches_with_short_budget_and_llm_strips_fences(monkeypatch):
+    import asyncio
+    # 1. _parse_json_content strips optional markdown fences
+    assert compiler._parse_json_content('```json\n{"a": 1}\n```') == {"a": 1}
+    assert compiler._parse_json_content('  ```\n{"a": 2}\n```  ') == {"a": 2}
+    assert compiler._parse_json_content('{"a": 3}') == {"a": 3}
+
+    # 2. _llm sends max_tokens=2048 and strips fences from response content
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": '```json\n{"ok": true}\n```'}}]}
+
+    class FakeClient:
+        async def post(self, url, json, timeout, headers):
+            captured["max_tokens"] = json["max_tokens"]
+            return FakeResp()
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.delenv("LLM_DISABLE", raising=False)
+    monkeypatch.setattr(compiler, "_get_client", lambda: FakeClient())
+    assert asyncio.run(compiler._llm("hello", 1.0)) == {"ok": True}
+    assert captured["max_tokens"] == 2048
+
+    # 3. _compile_one still launches first call when 0 < remaining < 0.5
+    calls = {"n": 0}
+
+    async def fast_llm(text, timeout):
+        calls["n"] += 1
+        return {"when": {"fact": "event.amount", "op": "gte", "value": 1},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
+
+    monkeypatch.setattr(compiler, "_llm", fast_llm)
+    monkeypatch.setattr(compiler, "_cache", dict(compiler._cache))
+    monkeypatch.setattr(compiler, "_persist", lambda: None)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        return await compiler._compile_one("short budget amount at least 1", loop.time() + 0.25)
+
+    res = asyncio.run(go())
+    assert calls["n"] == 1 and res["when"]["value"] == 1

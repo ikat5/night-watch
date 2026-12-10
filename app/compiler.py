@@ -273,6 +273,15 @@ def _get_client():
     return _client
 
 
+def _parse_json_content(content):
+    """Parse LLM completion text, stripping optional markdown code fences."""
+    s = content.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*\n?", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\n?```\s*$", "", s)
+    return json.loads(s)
+
+
 async def _llm(text, timeout):
     key = os.environ.get("LLM_API_KEY")
     if not key or os.environ.get("LLM_DISABLE") == "1":
@@ -281,7 +290,7 @@ async def _llm(text, timeout):
     body = {
         "model": os.environ.get("LLM_MODEL", "deepseek-chat"),
         "temperature": 0,
-        "max_tokens": 1200,
+        "max_tokens": 2048,
         "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": system_prompt()},
                      {"role": "user", "content": f"TEXT: {text}\nJSON:"}],
@@ -289,7 +298,7 @@ async def _llm(text, timeout):
     r = await _get_client().post(f"{base}/chat/completions", json=body, timeout=timeout,
                                  headers={"Authorization": f"Bearer {key}"})
     r.raise_for_status()
-    return json.loads(r.json()["choices"][0]["message"]["content"])
+    return _parse_json_content(r.json()["choices"][0]["message"]["content"])
 
 
 async def _attempt(text, timeout):
@@ -304,7 +313,7 @@ async def _compile_one(text, deadline):
     def launch():
         nonlocal launched
         remaining = deadline - loop.time()
-        if launched >= MAX_CALLS or remaining < 0.5:
+        if launched >= MAX_CALLS or remaining <= 0 or (launched > 0 and remaining < 0.5):
             return
         pending.add(asyncio.ensure_future(_attempt(text, remaining)))
         launched += 1
@@ -336,7 +345,7 @@ async def _compile_one(text, deadline):
                 t.exception()
             else:
                 t.cancel()
-    raise CompileError(str(last))
+    raise CompileError(str(last) if last is not None else "compile timeout")
 
 
 def _compile_done(text, task):
