@@ -33,10 +33,8 @@ def test_goldens_live():
         pytest.skip("no LLM_API_KEY")
 
     async def go():
-        for t in GOLDENS:
-            compiler._cache.pop(t, None)
         loop = asyncio.get_running_loop()
-        return await asyncio.gather(*(compiler.compile_text(t, loop.time() + 6) for t in GOLDENS),
+        return await asyncio.gather(*(compiler._compile_with_llm(t, loop.time() + 6) for t in GOLDENS),
                                     return_exceptions=True)
     results = asyncio.run(go())
     bad = []

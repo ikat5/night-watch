@@ -192,7 +192,7 @@ def test_validator_requires_grounded_literals(text, fact, op, correct, invalid):
         compiler.normalize(dict(raw, when=dict(cond, value=invalid)), text)
 
 
-def test_validator_rejects_none_literals_outside_is_missing():
+def test_validator_rejects_ungrounded_null_literals():
     base_then = {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}
     for op in ("eq", "neq"):
         with pytest.raises(compiler.CompileError):

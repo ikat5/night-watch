@@ -1,67 +1,29 @@
-"""English rule text -> compiled rule, via an LLM plus a strict validator (RL §1, §1.7, §1.8).
+"""Compile English rules locally, with a validated LLM fallback (RL §1.7–1.8).
 
-Validated translations are cached by text in memory and on disk.
+Translations are cached by exact text. LLM results are persisted for restart.
 """
 import asyncio
 import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 
 import httpx
 
-from .keywords import (BUILTINS, DECISIONS, EVENT_PATHS, EVENT_TYPES, FEATURES, KNOWN_FACTS, OPS,
-                       REASONS)
-from .validate import AGE_BANDS, ENTRY_MODES, RAILS, SEGMENTS, VERDICTS
+from .keywords import BUILTINS, DECISIONS, EVENT_PATHS, FEATURES, KNOWN_FACTS, OPS, REASONS
+from .rule_parser import MAX_DEPTH, RuleSyntaxError, grounded_text, parse_rule
+from .rule_phrases import NUMBER, mentioned_enum
 
 log = logging.getLogger("nightwatch.compiler")
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures" / "compiled.json"
 COMPILE_BUDGET_S = 5.0
-MAX_DEPTH = 8
 HEDGE_AFTER_S = 1.5  # DeepSeek usually answers in 1-2 s; a slower call gets a parallel twin
 MAX_CALLS = 3
-ENUM_FIELDS = {
-    "event.rail": RAILS,
-    "event.customer.segment": SEGMENTS,
-    "event.customer.age_band": AGE_BANDS,
-    "event.entry_mode": ENTRY_MODES,
-    "event.verdict": VERDICTS,
-    "event.type": EVENT_TYPES,
-}
-ENUM_WORDS = {
-    "STUDENT": r"students?",
-    "BUSINESS": r"business(?:es)?",
-    "ELDERLY": r"senior citizens?",
-    "EXPAT_FAMILY": r"expat(?:riate)? famil(?:y|ies)",
-    "18-25": r"18\s*(?:[-–]|to|through|and)\s*25",
-    "26-35": r"26\s*(?:[-–]|to|through|and)\s*35",
-    "36-45": r"36\s*(?:[-–]|to|through|and)\s*45",
-    "46-59": r"46\s*(?:[-–]|to|through|and)\s*59",
-    "60+": r"60(?: years?(?: old)?)?\s+(?:or more|or older|and older|and up)|at least 60",
-    "INTERNAL": r"intrabank|within (?:the|this|the same|same) bank",
-    "POS": r"point[ -]of[ -]sale",
-    "FRAUD": r"fraudulent",
-    "LEGIT": r"legitimate",
-    "LOGIN": r"log[ -]?ins?",
-    "DEVICE_CHANGE": r"device changes?",
-    "SIM_SWAP": r"SIM swaps?",
-    "PASSWORD_RESET": r"password resets?",
-    "BENEFICIARY_ADD": r"beneficiary (?:adds?|additions?)|adding a beneficiary",
-    "TRANSFER": r"transfers?",
-    "MFS_CASHOUT": r"MFS cash[ -]?outs?",
-    "CARD_TXN": r"card (?:payments?|transactions?)",
-    "BILL_PAY": r"bill payments?",
-    "SALARY_CREDIT": r"salary credits?",
-    "REMITTANCE_IN": r"incoming remittances?",
-    "ANALYST_VERDICT": r"analyst verdicts?",
-    "SESSION_START": r"session starts?",
-    "SESSION_END": r"session ends?",
-    "RULES_UPDATE": r"rules(?:et)? updates?",
-}
-QUOTED = re.compile(r'"([^"]*)"')
-NUMBER = re.compile(r"(?<![\w.+-])(?<![0-9],)[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?![\w+-]|[.,][0-9])")
+_GROUNDED_NUMBER = re.compile(rf"(?<![\w.+-])(?<![0-9],){NUMBER}(?![\w+-]|[.,][0-9])")
+_GROUNDED_NULL = re.compile(r"\bnull\b", re.IGNORECASE)
 RESERVED_FACT_PREFIXES = ("f.", "event.", "txn.", "account.", "counterparty.")
 
 _cache = {}
@@ -105,15 +67,6 @@ def _persist():
 
 # --- validator ---------------------------------------------------------------------------
 
-def _mentioned_enum(fact, value, text):
-    if value not in ENUM_FIELDS.get(fact, ()):
-        return False
-    code = r"fraud(?!\s+reason\b)" if value == "FRAUD" else re.escape(value)
-    words = ENUM_WORDS.get(value)
-    alternatives = f"{code}|{words}" if words else code
-    return re.search(rf"(?<![\w+-])(?:{alternatives})(?![\w+-])", text, re.IGNORECASE) is not None
-
-
 def _check_value(fact, op, value, text, numbers, strings):
     if op == "is_missing":
         return None
@@ -126,7 +79,7 @@ def _check_value(fact, op, value, text, numbers, strings):
             if not literal.is_integer():
                 raise CompileError("non-integer number")
             literal = int(literal)
-        if type(literal) not in (int, str, bool):
+        if type(literal) not in (int, str, bool) and (literal is not None or not _GROUNDED_NULL.search(text)):
             raise CompileError("expected a scalar literal")
         if op in ("gt", "gte", "lt", "lte") and type(literal) is not int:
             raise CompileError(f"{op} needs an integer")
@@ -134,7 +87,7 @@ def _check_value(fact, op, value, text, numbers, strings):
             raise CompileError("contains_any needs strings")
         if type(literal) is int and str(literal) not in numbers:
             raise CompileError(f"number {literal} not in text")
-        if isinstance(literal, str) and literal not in strings and not _mentioned_enum(fact, literal, text):
+        if isinstance(literal, str) and literal not in strings and not mentioned_enum(fact, literal, text):
             raise CompileError(f"string {literal!r} not in text")
         normalized.append(literal)
     return normalized if array else normalized[0]
@@ -165,7 +118,7 @@ def _check_cond(c, text, numbers, strings, depth=1):
 
 
 def normalize(raw, text):
-    """Validate and repair an LLM result. Raises CompileError."""
+    """Validate a compiled rule against its source text. Raises CompileError."""
     if not isinstance(raw, dict):
         raise CompileError("not an object")
     then = raw.get("then")
@@ -179,9 +132,14 @@ def normalize(raw, text):
     if type(stop) is not bool:
         raise CompileError("bad stop")
     freeze = then.get("freeze") is True and decision == "DECLINE"
-    strings = set(QUOTED.findall(text))
-    unquoted = QUOTED.sub(" ", text)
-    numbers = {token.removeprefix("+").replace(",", "") for token in NUMBER.findall(unquoted)}
+    try:
+        unquoted, strings = grounded_text(text)
+    except RuleSyntaxError as exc:
+        raise CompileError(str(exc)) from exc
+    numbers = set()
+    for token in _GROUNDED_NUMBER.findall(unquoted):
+        digits = token.lstrip("+-").replace(",", "").lstrip("0") or "0"
+        numbers.add("-" + digits if token.startswith("-") and digits != "0" else digits)
     when = _check_cond(raw.get("when"), unquoted, numbers, strings)
     return {"when": when, "then": {"decision": decision, "reason": reason, "freeze": freeze}, "stop": stop}
 
@@ -305,7 +263,7 @@ async def _attempt(text, timeout):
     return normalize(await _llm(text, timeout), text)
 
 
-async def _compile_one(text, deadline):
+async def _compile_with_llm(text, deadline):
     """Up to 3 LLM calls inside the deadline: a hedge call starts when one is slow, a retry when one fails."""
     loop = asyncio.get_running_loop()
     pending, last, launched = set(), None, 0
@@ -346,6 +304,18 @@ async def _compile_one(text, deadline):
             else:
                 t.cancel()
     raise CompileError(str(last) if last is not None else "compile timeout")
+
+
+async def _compile_one(text, deadline):
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise CompileError("compile timeout")
+    try:
+        compiled = parse_rule(text, time.monotonic() + remaining)
+    except RuleSyntaxError:
+        return await _compile_with_llm(text, deadline)
+    _cache[text] = compiled
+    return compiled
 
 
 def _compile_done(text, task):
