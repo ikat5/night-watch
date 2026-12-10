@@ -126,7 +126,7 @@ def _check_value(fact, op, value, text, numbers, strings):
             if not literal.is_integer():
                 raise CompileError("non-integer number")
             literal = int(literal)
-        if type(literal) not in (int, str, bool, type(None)):
+        if type(literal) not in (int, str, bool):
             raise CompileError("expected a scalar literal")
         if op in ("gt", "gte", "lt", "lte") and type(literal) is not int:
             raise CompileError(f"{op} needs an integer")

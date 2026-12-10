@@ -192,6 +192,18 @@ def test_validator_requires_grounded_literals(text, fact, op, correct, invalid):
         compiler.normalize(dict(raw, when=dict(cond, value=invalid)), text)
 
 
+def test_validator_rejects_none_literals_outside_is_missing():
+    base_then = {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}
+    for op in ("eq", "neq"):
+        with pytest.raises(compiler.CompileError):
+            compiler.normalize({"when": {"fact": "f.mins_since_login", "op": op, "value": None},
+                                "then": base_then, "stop": False}, "Hold if login missing.")
+    for op in ("in", "not_in"):
+        with pytest.raises(compiler.CompileError):
+            compiler.normalize({"when": {"fact": "event.memo", "op": op, "value": ["ok", None]},
+                                "then": base_then, "stop": False}, 'Hold if memo is "ok".')
+
+
 def test_compile_cache_revalidates_previous_translations(monkeypatch, tmp_path):
     valid = "The amount is at least 50 Taka."
     invalid = "The amount is at least 50,000 Taka."
