@@ -196,6 +196,21 @@ def test_compile_cache_revalidates_previous_translations(monkeypatch, tmp_path):
     assert invalid not in compiler._cache
 
 
+def test_system_prompt_lists_all_enums():
+    from app import keywords, validate
+    prompt = compiler.system_prompt()
+    all_enums = (
+        set(keywords.EVENT_TYPES)
+        | validate.SEGMENTS
+        | validate.AGE_BANDS
+        | validate.RAILS
+        | validate.ENTRY_MODES
+        | validate.VERDICTS
+    )
+    missing = [e for e in sorted(all_enums) if e not in prompt]
+    assert not missing, missing
+
+
 # --- features not covered above (RL §2 Features, keywords.FEATURES desc) -----------------------------
 
 def cash(acct="A-1", amount=100, agent="G-1", cid="C-1", memo=None):
