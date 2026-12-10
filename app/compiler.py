@@ -1,7 +1,6 @@
 """English rule text -> compiled rule, via an LLM plus a strict validator (RL §1, §1.7, §1.8).
 
-Compilation is a pure function of the text, so results are cached globally (memory + disk)
-and the same night always gets the same rules.
+Validated translations are cached by text in memory and on disk.
 """
 import asyncio
 import json
@@ -19,11 +18,50 @@ from .validate import AGE_BANDS, ENTRY_MODES, RAILS, SEGMENTS, VERDICTS
 log = logging.getLogger("nightwatch.compiler")
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures" / "compiled.json"
-COMPILE_BUDGET_S = 5.0  # a request queued behind a compile still answers well under 8 s
+COMPILE_BUDGET_S = 5.0
 MAX_DEPTH = 8
 HEDGE_AFTER_S = 1.5  # DeepSeek usually answers in 1-2 s; a slower call gets a parallel twin
 MAX_CALLS = 3
-ENUM_VALUES = set().union(RAILS, SEGMENTS, AGE_BANDS, ENTRY_MODES, VERDICTS, EVENT_TYPES)
+ENUM_FIELDS = {
+    "event.rail": RAILS,
+    "event.customer.segment": SEGMENTS,
+    "event.customer.age_band": AGE_BANDS,
+    "event.entry_mode": ENTRY_MODES,
+    "event.verdict": VERDICTS,
+    "event.type": EVENT_TYPES,
+}
+ENUM_WORDS = {
+    "STUDENT": r"students?",
+    "BUSINESS": r"business(?:es)?",
+    "ELDERLY": r"senior citizens?",
+    "EXPAT_FAMILY": r"expat(?:riate)? famil(?:y|ies)",
+    "18-25": r"18\s*(?:[-–]|to|through|and)\s*25",
+    "26-35": r"26\s*(?:[-–]|to|through|and)\s*35",
+    "36-45": r"36\s*(?:[-–]|to|through|and)\s*45",
+    "46-59": r"46\s*(?:[-–]|to|through|and)\s*59",
+    "60+": r"60(?: years?(?: old)?)?\s+(?:or more|or older|and older|and up)|at least 60",
+    "INTERNAL": r"intrabank|within (?:the|this|the same|same) bank",
+    "POS": r"point[ -]of[ -]sale",
+    "FRAUD": r"fraudulent",
+    "LEGIT": r"legitimate",
+    "LOGIN": r"log[ -]?ins?",
+    "DEVICE_CHANGE": r"device changes?",
+    "SIM_SWAP": r"SIM swaps?",
+    "PASSWORD_RESET": r"password resets?",
+    "BENEFICIARY_ADD": r"beneficiary (?:adds?|additions?)|adding a beneficiary",
+    "TRANSFER": r"transfers?",
+    "MFS_CASHOUT": r"MFS cash[ -]?outs?",
+    "CARD_TXN": r"card (?:payments?|transactions?)",
+    "BILL_PAY": r"bill payments?",
+    "SALARY_CREDIT": r"salary credits?",
+    "REMITTANCE_IN": r"incoming remittances?",
+    "ANALYST_VERDICT": r"analyst verdicts?",
+    "SESSION_START": r"session starts?",
+    "SESSION_END": r"session ends?",
+    "RULES_UPDATE": r"rules(?:et)? updates?",
+}
+QUOTED = re.compile(r'"([^"]*)"')
+NUMBER = re.compile(r"(?<![\w.+-])(?<![0-9],)[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?![\w+-]|[.,][0-9])")
 
 _cache = {}
 _inflight = {}
@@ -39,11 +77,18 @@ def _cache_path():
 
 
 def load_cache():
-    for p in (FIXTURES, _cache_path()):
+    for p in (_cache_path(), FIXTURES):
         try:
-            _cache.update(json.loads(p.read_text(encoding="utf-8")))
+            entries = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            pass
+            continue
+        if not isinstance(entries, dict):
+            continue
+        for text, rule in entries.items():
+            try:
+                _cache[text] = normalize(rule, text)
+            except CompileError:
+                log.warning("ignoring an invalid translation in %s", p.name)
 
 
 def _persist():
@@ -59,59 +104,61 @@ def _persist():
 
 # --- validator ---------------------------------------------------------------------------
 
-def _digits(text):
-    """Every number the text states, also with thousands separators removed ("50,000" -> 50000)."""
-    found = set(re.findall(r"\d+", text))
-    found |= {m.replace(",", "") for m in re.findall(r"\d{1,3}(?:,\d{3})+", text)}
-    return found
+def _mentioned_enum(fact, value, text):
+    if value not in ENUM_FIELDS.get(fact, ()):
+        return False
+    code = r"fraud(?!\s+reason\b)" if value == "FRAUD" else re.escape(value)
+    words = ENUM_WORDS.get(value)
+    alternatives = f"{code}|{words}" if words else code
+    return re.search(rf"(?<![\w+-])(?:{alternatives})(?![\w+-])", text, re.IGNORECASE) is not None
 
 
-def _check_value(op, v, text, digits):
+def _check_value(fact, op, value, text, numbers, strings):
     if op == "is_missing":
         return None
-    if op in ("gt", "gte", "lt", "lte"):
-        if type(v) is float and v.is_integer():
-            v = int(v)
-        if type(v) is not int:
-            raise CompileError(f"{op} needs an integer")
-    if op in ("in", "not_in", "contains_any"):
-        if not isinstance(v, list):
-            raise CompileError(f"{op} needs a list")
-        if op == "contains_any" and not all(isinstance(e, str) for e in v):
-            raise CompileError("contains_any needs strings")
-    for e in (v if isinstance(v, list) else [v]):
-        if type(e) is float:
-            if not e.is_integer():
+    array = op in ("in", "not_in", "contains_any")
+    if array and not isinstance(value, list):
+        raise CompileError(f"{op} needs a list")
+    normalized = []
+    for literal in value if array else [value]:
+        if type(literal) is float:
+            if not literal.is_integer():
                 raise CompileError("non-integer number")
-            e = int(e)
-        if type(e) is int and str(abs(e)) not in digits:
-            raise CompileError(f"number {e} not in text")
-        if isinstance(e, str) and e not in text and e not in ENUM_VALUES:
-            raise CompileError(f"string {e!r} not in text")
-    if isinstance(v, list):
-        return [int(e) if type(e) is float else e for e in v]
-    return int(v) if type(v) is float else v
+            literal = int(literal)
+        if type(literal) not in (int, str, bool, type(None)):
+            raise CompileError("expected a scalar literal")
+        if op in ("gt", "gte", "lt", "lte") and type(literal) is not int:
+            raise CompileError(f"{op} needs an integer")
+        if op == "contains_any" and not isinstance(literal, str):
+            raise CompileError("contains_any needs strings")
+        if type(literal) is int and str(literal) not in numbers:
+            raise CompileError(f"number {literal} not in text")
+        if isinstance(literal, str) and literal not in strings and not _mentioned_enum(fact, literal, text):
+            raise CompileError(f"string {literal!r} not in text")
+        normalized.append(literal)
+    return normalized if array else normalized[0]
 
 
-def _check_cond(c, text, digits, depth=1):
+def _check_cond(c, text, numbers, strings, depth=1):
     if depth > MAX_DEPTH or not isinstance(c, dict) or len(c) == 0:
         raise CompileError("bad condition")
     if "all" in c or "any" in c:
         k = "all" if "all" in c else "any"
-        if not isinstance(c[k], list):
-            raise CompileError("group needs a list")
-        return {k: [_check_cond(x, text, digits, depth + 1) for x in c[k]]}
-    if "not" in c:
-        return {"not": _check_cond(c["not"], text, digits, depth + 1)}
+        if len(c) != 1 or not isinstance(c[k], list):
+            raise CompileError("bad group")
+        return {k: [_check_cond(x, text, numbers, strings, depth + 1) for x in c[k]]}
+    if set(c) == {"not"}:
+        return {"not": _check_cond(c["not"], text, numbers, strings, depth + 1)}
     fact, op = c.get("fact"), c.get("op")
-    if not isinstance(fact, str) or op not in OPS:
+    if (set(c) != {"fact", "op", "value"} or not isinstance(fact, str)
+            or not isinstance(op, str) or op not in OPS):
         raise CompileError("bad leaf")
     if fact not in KNOWN_FACTS and not fact.startswith("UNDEFINED:"):
         fact = "UNDEFINED:" + fact
     m = re.search(r"_(\d+)m(?:_inc)?$", fact)
-    if m and m.group(1) not in digits:
+    if m and m.group(1) not in numbers:
         raise CompileError(f"window of {fact} not in text")
-    return {"fact": fact, "op": op, "value": _check_value(op, c.get("value"), text, digits)}
+    return {"fact": fact, "op": op, "value": _check_value(fact, op, c["value"], text, numbers, strings)}
 
 
 def normalize(raw, text):
@@ -119,15 +166,21 @@ def normalize(raw, text):
     if not isinstance(raw, dict):
         raise CompileError("not an object")
     then = raw.get("then")
-    if not isinstance(then, dict) or then.get("decision") not in DECISIONS or then.get("reason") not in REASONS:
+    if not isinstance(then, dict):
+        raise CompileError("bad outcome")
+    decision, reason = then.get("decision"), then.get("reason")
+    if (not isinstance(decision, str) or decision not in DECISIONS
+            or not isinstance(reason, str) or reason not in REASONS):
         raise CompileError("bad outcome")
     stop = raw.get("stop")
     if type(stop) is not bool:
         raise CompileError("bad stop")
-    freeze = then.get("freeze") is True and then["decision"] == "DECLINE"
-    when = _check_cond(raw.get("when"), text, _digits(text))
-    return {"when": when, "then": {"decision": then["decision"], "reason": then["reason"],
-                                   "freeze": freeze}, "stop": stop}
+    freeze = then.get("freeze") is True and decision == "DECLINE"
+    strings = set(QUOTED.findall(text))
+    unquoted = QUOTED.sub(" ", text)
+    numbers = {token.removeprefix("+").replace(",", "") for token in NUMBER.findall(unquoted)}
+    when = _check_cond(raw.get("when"), unquoted, numbers, strings)
+    return {"when": when, "then": {"decision": decision, "reason": reason, "freeze": freeze}, "stop": stop}
 
 
 # --- prompt --------------------------------------------------------------------------------
@@ -254,7 +307,10 @@ async def _compile_one(text, deadline):
     launch()
     try:
         while pending:
-            done, _ = await asyncio.wait(pending, timeout=HEDGE_AFTER_S,
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            done, _ = await asyncio.wait(pending, timeout=min(HEDGE_AFTER_S, remaining),
                                          return_when=asyncio.FIRST_COMPLETED)
             if not done:  # slow call: hedge with a parallel one
                 launch()
@@ -271,8 +327,17 @@ async def _compile_one(text, deadline):
                 launch()
     finally:
         for t in pending:
-            t.cancel()
+            if t.done() and not t.cancelled():
+                t.exception()
+            else:
+                t.cancel()
     raise CompileError(str(last))
+
+
+def _compile_done(text, task):
+    _inflight.pop(text, None)
+    if not task.cancelled():
+        task.exception()
 
 
 async def compile_text(text, deadline):
@@ -282,28 +347,32 @@ async def compile_text(text, deadline):
     if task is None:
         task = asyncio.ensure_future(_compile_one(text, deadline))
         _inflight[text] = task
-        task.add_done_callback(lambda _t: _inflight.pop(text, None))
-    return await asyncio.shield(task)
+        task.add_done_callback(lambda t: _compile_done(text, t))
+    async with asyncio.timeout_at(deadline):
+        return await asyncio.shield(task)
+
+
+def empty_ruleset(rs):
+    default = rs.get("default") if isinstance(rs.get("default"), dict) else {}
+    default = {"decision": default.get("decision", "APPROVE"), "reason": default.get("reason", "NONE")}
+    return {"version": rs.get("version"), "default": default, "rules": []}
 
 
 async def compile_ruleset(rs):
-    """Return (compiled ruleset, number of enabled rules that failed). Never raises."""
-    default = rs.get("default") if isinstance(rs.get("default"), dict) else {}
-    default = {"decision": default.get("decision", "APPROVE"), "reason": default.get("reason", "NONE")}
-    enabled = [r for r in rs.get("rules", []) if isinstance(r, dict) and r.get("enabled") is True
-               and isinstance(r.get("text"), str)]
+    """Return a complete compiled ruleset or None if any enabled rule failed."""
+    enabled = [r for r in rs.get("rules", []) if isinstance(r, dict) and r.get("enabled") is True]
+    if any(not isinstance(r.get("text"), str) or not isinstance(r.get("id"), str)
+           or type(r.get("priority")) is not int for r in enabled):
+        return None
     deadline = asyncio.get_running_loop().time() + COMPILE_BUDGET_S
-    tasks = [asyncio.ensure_future(compile_text(r["text"], deadline)) for r in enabled]
-    if tasks:  # hard cap: a slow LLM must never hold the seq queue past the 8 s answer limit
-        await asyncio.wait(tasks, timeout=COMPILE_BUDGET_S)
-    rules, failed = [], 0
-    for r, t in zip(enabled, tasks):
-        if not t.done() or t.cancelled() or t.exception() is not None:
-            t.cancel()  # the shared compile keeps running (shielded) and fills the cache later
-            failed += 1
-            continue
-        rules.append({"id": r["id"], "priority": r["priority"], "enabled": True, **t.result()})
-    return {"version": rs.get("version"), "default": default, "rules": rules}, failed
+    translations = await asyncio.gather(*(compile_text(r["text"], deadline) for r in enabled),
+                                        return_exceptions=True)
+    if any(isinstance(r, BaseException) for r in translations):
+        return None
+    ruleset = empty_ruleset(rs)
+    ruleset["rules"] = [{"id": r["id"], "priority": r["priority"], "enabled": True, **translation}
+                        for r, translation in zip(enabled, translations)]
+    return ruleset
 
 
 load_cache()

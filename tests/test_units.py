@@ -1,4 +1,5 @@
 """Unit checks: operators (RL §1.4), combine, features (RL §1.6), compiler validator (RL §1.8)."""
+import json
 from datetime import timedelta
 
 import pytest
@@ -151,10 +152,48 @@ def test_validator_grounding_and_repair():
 
 def test_validator_whole_float_single_value_becomes_int():
     text = "Hold it when the amount is 50000 Taka or is one of these: 7."
+    raw = {"then": {"decision": "HOLD", "reason": "NONE"}, "stop": False}
     for op in ("eq", "neq"):
-        got = compiler._check_value(op, 50000.0, text, compiler._digits(text))
+        cond = {"fact": "event.amount", "op": op, "value": 50000.0}
+        got = compiler.normalize(dict(raw, when=cond), text)["when"]["value"]
         assert got == 50000 and type(got) is int
-    assert compiler._check_value("in", [7.0], text, compiler._digits(text)) == [7]
+    cond = {"fact": "event.amount", "op": "in", "value": [7.0]}
+    assert compiler.normalize(dict(raw, when=cond), text)["when"]["value"] == [7]
+
+
+@pytest.mark.parametrize("text,fact,op,correct,invalid", [
+    ("The amount is at least 50,000 Taka.", "event.amount", "gte", 50000, 50),
+    ("The amount is at least 12,345 Taka.", "event.amount", "gte", 12345, 345),
+    ("The amount is less than -5 Taka.", "event.amount", "lt", -5, 5),
+    ('The amount is the string "7000".', "event.amount", "eq", "7000", 7000),
+    ('The memo contains any of these: "Cash", "উপহার".', "event.memo", "contains_any", ["Cash", "উপহার"], ["ash"]),
+    ('The memo contains any of these: "".', "event.memo", "contains_any", [""], [" "]),
+    ("The transfer is sent by RTGS.", "event.rail", "eq", "RTGS", "BEFTN"),
+    ("The customer is an elderly customer.", "event.customer.segment", "eq", "ELDERLY", "BUSINESS"),
+    ("The customer is aged 60 or more.", "event.customer.age_band", "eq", "60+", "46-59"),
+    ("The payment is made at a point of sale.", "event.entry_mode", "eq", "POS", "ONLINE"),
+    ("The analyst verdict is legitimate, with no fraud reason.", "event.verdict", "eq", "LEGIT", "FRAUD"),
+])
+def test_validator_requires_grounded_literals(text, fact, op, correct, invalid):
+    cond = {"fact": fact, "op": op, "value": correct}
+    raw = {"then": {"decision": "HOLD", "reason": "NONE"}, "stop": False, "when": cond}
+    assert compiler.normalize(raw, text)["when"]["value"] == correct
+    with pytest.raises(compiler.CompileError):
+        compiler.normalize(dict(raw, when=dict(cond, value=invalid)), text)
+
+
+def test_compile_cache_revalidates_previous_translations(monkeypatch, tmp_path):
+    valid = "The amount is at least 50 Taka."
+    invalid = "The amount is at least 50,000 Taka."
+    rule = {"when": {"fact": "event.amount", "op": "gte", "value": 50},
+            "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
+    path = tmp_path / "compiled_cache.json"
+    path.write_text(json.dumps({valid: rule, invalid: rule}), encoding="utf-8")
+    monkeypatch.setenv("COMPILE_CACHE", str(path))
+    monkeypatch.setattr(compiler, "_cache", {})
+    compiler.load_cache()
+    assert compiler._cache[valid] == rule
+    assert invalid not in compiler._cache
 
 
 # --- features not covered above (RL §2 Features, keywords.FEATURES desc) -----------------------------

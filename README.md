@@ -37,8 +37,14 @@ PYTHONPATH=. .venv/bin/python tests/load.py --url http://localhost:8000         
 | `app/rules.py` | Operators, rule order, combine, facts echo |
 | `app/features.py` | `event.*` paths, built-in facts, all `f.*` features |
 | `app/keywords.py` | Single keyword table (feeds both the engine and the LLM prompt) |
-| `app/compiler.py` | LLM rule compiler (hedged calls, 5 s cap, late fill), validator, cache (`fixtures/compiled.json` seed) |
-| `app/persist.py` | SQLite event log (`NW_DB`, default `data/nightwatch.db`), replayed at boot so a restart keeps every night |
+| `app/compiler.py` | LLM rule compiler with hedged calls, a 5 s budget, literal validation and a disk cache seeded from `fixtures/compiled.json` |
+| `app/persist.py` | SQLite event and response log (`NW_DB`, default `data/nightwatch.db`) with compiled rulesets for restart replay |
+
+Rule changes take effect at their sequence. If any enabled rule fails to compile, the service caches a 422 response and consumes the sequence. A failed start uses its configured default with no active rules. A failed update keeps the previous ruleset.
+
+On first replay of an older SQLite log, the service reconstructs and saves outcomes using the available translations. Earlier partial ruleset changes could have occurred between events, so the old event log may yield a different result on migration.
+
+The supplied spec leaves multi-match decisions and repeated reasons open. Pending organizer clarification, the engine chooses the most severe matching decision and reports distinct reasons in evaluation order, omitting `NONE` when another code is present.
 
 ## Deploy
 

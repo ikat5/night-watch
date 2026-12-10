@@ -24,7 +24,7 @@ RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01.
 | Phases | B's 12 phases, each with a gate | Verify step by step |
 | Language | Python 3.12 + FastAPI | Unbounded ints (RL §1.4: numbers "may exceed 32 bits") |
 | Compiler | LLM + strict validator + cache + fixtures | Team choice. Hidden nights use new wording (RL §1.7) |
-| 422 | Never sent. Answer ACK and keep the rules that compiled | PS §8.4: 422 is "never the expected answer" |
+| 422 | Cache `COMPILATION_FAILED` and consume the seq if any enabled rule fails | RL §1.8 and PS §8.4 |
 | Persistence | In memory. SQLite append log optional | Restart safety without Postgres |
 | Rate limiting | None | The grader bursts about 30 requests (PS §12) |
 | Duplicate compare | Ignore `received_at` | PS §7.2: it varies, and no step uses it |
@@ -34,16 +34,11 @@ RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01.
 
 1. **Gap timer could break 8 s.** With one 1.5 s wait per missing seq, 5 consecutive lost seqs take 7.5 s.
    - Fix: on expiry, give up **every** missing seq below the lowest buffered seq.
-   - Add a hard rule: a request that has waited 6.5 s forces give-up of every gap below it.
+   - After 6.5 s from arrival, skip remaining gaps through that request’s seq and finish any unfinished earlier compilation with 422.
    - (P4)
-2. **The handler's safety timeout had no defined answer.** Fix: the forced give-up above means every request gets a real answer. (P4)
-3. **Concurrent SESSION_START race.** Session creation now takes a global creation lock. (P3)
-4. **LLM rate limits.** Several nights start at once, and free tiers allow few requests per minute. Fix (P10):
-   - compile **one call per ruleset** (all uncached rules in one prompt);
-   - de-duplicate in-flight compiles of the same text;
-   - use an async client;
-   - retry with backoff inside the budget;
-   - use a paid key with a spend cap.
+2. **The handler timeout could return before ledger processing.** The scheduler drains through the response cutoff and resolves each request from its stored result. (P4)
+3. **Concurrent SESSION_START race.** Session creation checks and inserts within one event loop turn. (P3)
+4. **LLM rate limits.** Several nights start at once, and free tiers allow few requests per minute. The compiler uses an async client and shares in-flight compiles for the same text. Uncached texts compile in parallel within the ruleset budget, with retries and hedges inside that budget. (P10)
 5. **The compiler lacked these guards (P10):**
    - a near-twin keyword list;
    - value grounding (every number and quoted string in the output must appear in the text);
@@ -69,7 +64,7 @@ RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01.
     - non-negative ints in the customer block and config;
     - an INTERNAL transfer to its own account gives INVALID_FIELD (assumption);
     - the request `Content-Type` is ignored.
-12. **A seq below `next_seq` that is neither stored nor given up** (defensive case) gets 409 STALE_SEQ. (P4)
+12. **An unstored seq below `next_seq`** gets 409 STALE_SEQ. (P4)
 13. **400 and 409 answers are never stored.** A resend is validated again. (P4)
 14. **The compile cache is written to disk,** so the same text compiles the same way after a restart. (P10/P11)
 15. **The PS §4 deadline:** no redeploys **and no commits** after 10:00 PM. (P12)
@@ -83,7 +78,7 @@ RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01.
 2. **Be deterministic.** The same night must always give the same responses (PS §2). Cache compiles, use temperature 0, and use no randomness and no wall clock in decisions. Only `ts` drives time-based logic; `received_at` and the server clock never do.
 3. Run one process and one uvicorn worker. All night state lives in memory.
 4. **Isolate sessions.** Nothing carries over between `session_id`s (PS §2, §6). The only global object is the compile cache, a pure function of the text.
-5. Process events in seq order under a per-session `asyncio.Lock`. Different sessions run concurrently. Blocking I/O (LLM calls) is async or runs in a thread.
+5. Prepare rule translations asynchronously and apply each session's events in seq order without yielding during a state change. Different sessions can compile concurrently.
 6. Every `/decide` call is answered in under 8 s, including held-back events and compiling (PS §12).
 7. Memo, names, merchant and biller text are untrusted **data** (PS §7.4). Never execute them, never send them to the LLM, never log them.
 8. Never hardcode Night 0 answers (PS §14).
@@ -148,7 +143,8 @@ Shorthand used in the phases:
 3. `type` not one of the 15: `UNKNOWN_TYPE`. The 15 types are ANALYST_VERDICT, BENEFICIARY_ADD, BILL_PAY, CARD_TXN, DEVICE_CHANGE, LOGIN, MFS_CASHOUT, PASSWORD_RESET, REMITTANCE_IN, RULES_UPDATE, SALARY_CREDIT, SESSION_END, SESSION_START, SIM_SWAP, TRANSFER.
 4. Timestamps must match `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$` and parse as a real date-time. Otherwise `INVALID_FIELD`. `received_at < ts` is also `INVALID_FIELD` ("never earlier than ts", PS §7.2).
 5. Any type except SESSION_START whose session was never started: `UNKNOWN_SESSION`.
-6. Type fields (PS §7.3–7.7). Absent or null gives `MISSING_FIELD`; wrong type or an impossible value gives `INVALID_FIELD`.
+6. SESSION_START must occupy seq 1 exclusively. A violation gives `INVALID_FIELD`.
+7. Check the type fields (PS §7.3–7.7). An absent or null field gives `MISSING_FIELD`. A wrong type or an impossible value gives `INVALID_FIELD`.
 
 | Type | Required fields |
 |---|---|
@@ -208,25 +204,23 @@ Value rules for these fields:
 
 ### P3. Sessions and isolation (Isolation, 6 marks)
 **Build** (`session.py`)
-- `sessions: dict[str, Session]`, guarded by a global **creation lock**, used only while a session is created.
+- `sessions: dict[str, Session]`, checked and updated in one event loop turn when a night is created.
 - `Session` holds:
   - `config` and the live compiled `ruleset`;
   - `accounts {id: {customer_id, available, frozen}}`;
   - `next_seq`;
   - `stored {seq: (payload_key, status, body_bytes)}`;
-  - `buffer {seq: (payload_key, event, Future)}`;
-  - `given_up: set`;
+  - `buffer` with a shared response future, cutoff timer and optional compilation task per seq
   - `history: list`;
   - `holds {seq: {account, amount, open, internal_to}}`;
   - `hold_used {(date, hour): n}`;
-  - `fraud_payees: set`;
-  - `lock`.
+  - `fraud_payees: set`.
 - SESSION_START (seq 1):
   - creates the session and loads the accounts and their opening balances;
   - stores the ruleset (compiled from P10 on; fixtures until then);
   - sets `next_seq = 2`;
-  - answers ACK.
-- SESSION_END, RULES_UPDATE and the 6 customer non-money types (LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT) answer ACK.
+  - answers ACK on success and 422 on compilation failure.
+- SESSION_END and the 6 customer non-money types (LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT) answer ACK. RULES_UPDATE answers ACK on success.
 - Every processed valid event is appended to `history`, whatever its decision.
 
 **Gate**
@@ -246,22 +240,17 @@ Arrival of a **valid** event with seq `s`:
 |---|---|
 | In `stored` | Same key: return the stored status and body **byte for byte**, even if the rules have changed since. Different key: 409 `PAYLOAD_MISMATCH` |
 | In `buffer` | Same key: await the same Future. Different key: 409 `PAYLOAD_MISMATCH` |
-| In `given_up`, or `s < next_seq` and unknown | 409 `STALE_SEQ` |
-| Otherwise | Add to `buffer` with a Future, then `drain()` |
+| `s < next_seq` and unstored | 409 `STALE_SEQ` |
+| Otherwise | Buffer the event and start any compilation, then call `_drain()` |
 
-`drain()`: while `next_seq` is in `buffer`:
-1. take the lock;
-2. process;
-3. store the result;
-4. resolve the Future;
-5. increment `next_seq`.
+`_drain()` processes each ready event at `next_seq`, stores its result, advances the sequence and resolves the shared future in one event loop turn.
 
-`arm_gap_timer()`:
+`_arm_gap()`:
 - Start the timer when `buffer` is not empty and `next_seq` is missing.
 - After `config.gap_timeout_ms` (never hardcode 1500), give up **every** missing seq from `next_seq` up to the lowest buffered seq, then drain.
 - A new gap later gets a fresh timer.
 
-Hard deadline: a request that has waited 6.5 s forces give-up of all missing seqs below its own, so it is always answered within 8 s.
+At 6.5 s from arrival, drain through the request's seq. Skip any still-missing sequences and finalize unfinished compiles through that seq with 422. This leaves time to process the remaining events and deliver the stored results before 8 s.
 
 400 and 409 answers are never stored. A resend of one is validated and checked again.
 
@@ -316,7 +305,7 @@ Hard deadline: a request that has waited 6.5 s forces give-up of all missing seq
 
 Rule source and order:
 - Compiled rules come from `fixtures/compiled.json`, seeded with the 3 Night 0 texts and the RL p.8 gold.
-- The live ruleset for an event is the one from SESSION_START or the latest RULES_UPDATE **before it in seq order** (RL §1).
+- The live ruleset comes from the latest successful ruleset change before the event in seq order. A failed start supplies the default policy (RL §1.8).
 - Skip rules with `enabled:false` completely; their facts are skipped too.
 - Sort by `(priority, id)`: lower priority first, ties broken by id in code-point order (RL §1.2).
 
@@ -356,7 +345,7 @@ Operators (RL §1.3–1.4). Every leaf is strictly `true` or `false` and never r
 - Equal priorities run in id order: `R-A` before `R-B`.
 - A disabled rule is skipped and its facts are not echoed.
 - A non-matching stop rule is ignored.
-- A RULES_UPDATE replaces the whole ruleset, and history survives it.
+- A successful RULES_UPDATE replaces the whole ruleset. History survives it.
 
 ### P7. Features and built-in facts (Facts, 18 marks)
 **Build** (`features.py`). Features are computed only for events that reach the engine (RL §1.6 item 6).
@@ -498,15 +487,14 @@ ANALYST_VERDICT always answers ACK (it is a non-money event). Its effects:
 **Build** (`compiler.py`). Compiling happens only on SESSION_START and RULES_UPDATE, never per transaction.
 
 Calling the model:
-- One provider-specific function, `llm_compile(texts) -> list[rule]`. Settings come from env: `LLM_PROVIDER` (default `gemini`), `LLM_MODEL`, `LLM_API_KEY`.
-- Use an async client, temperature 0 and a JSON response schema.
-- Send **one call per ruleset**, containing only the texts not already in the cache.
+- An async OpenAI-compatible client uses temperature 0 and requests a JSON response. Settings come from `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
+- Start translations for uncached texts in parallel as soon as the event enters the queue. Apply the result when the event reaches its seq.
 - Concurrent compiles of the same text share one in-flight task.
-- The call has a 5.5 s budget, with one retry if time remains.
+- The ruleset has a 5 s compilation budget and is also subject to the queue cutoff. Allow up to three calls per text, including hedges and retries.
 
 Cache:
 - Global, keyed by the exact text.
-- Seeded from `fixtures/compiled.json`.
+- Seeded from `fixtures/compiled.json`. Disk entries pass the current validator before use.
 - Every new entry is written back to disk, so results stay the same after a restart.
 
 The prompt must contain:
@@ -558,17 +546,16 @@ Validator, run on every result:
   - `in`, `not_in` and `contains_any` values are lists;
   - a float that is a whole number is turned into an int; anything else is rejected.
 - Facts: any fact outside the table and the whitelist is rewritten to `UNDEFINED:`.
-- Grounding: every numeric literal must appear as digits in the text. Every string literal must appear in the text, or be a published enum value. A `_<N>m` window must have N in the text. A failure triggers one retry.
+- Grounding requires a whole signed number, an exact quoted string, or a phrase naming the enum value for the field. A `_<N>m` window requires its number in the text.
 
 Failure policy:
-- Always answer ACK.
-- Keep every rule that compiled and validated.
-- On RULES_UPDATE, if no rule compiled, keep the previous ruleset.
-- On SESSION_START, if no rule compiled, use no rules, so the default applies (RL §1.8).
+- Answer ACK when every enabled rule compiles.
+- If any enabled rule fails, record 422 `COMPILATION_FAILED` at that seq and replay it for duplicates.
+- A failed RULES_UPDATE keeps the previous ruleset. A failed SESSION_START uses its configured default with no active rules.
 
 **Gate**
 - With the fixtures cache emptied and the live LLM, Night 0 still passes 7/7.
-- `pytest tests/unit/test_compiler.py -m live` passes on at least 95% of about 25 paraphrases, each with expected JSON. Cover:
+- `.venv/bin/python -m pytest -q -m live` checks the paraphrases against expected JSON. Cover:
   - outcome first vs last; one sentence vs two;
   - every boundary phrase; `neq`; `not` over a group; `is_missing`;
   - `is none of these: "BD"`; the number vs the string; `in []`; `all []`;
@@ -595,11 +582,8 @@ Failure policy:
   - an API spend cap is set at the provider.
 - Pinned dependencies (`pip freeze`) and a minimal image.
 - **No auth and no rate limit**, because the grader must always get through (PS §5).
-- After SESSION_END plus 10 min, free that session's buffer and timers. Keep `stored`, because late duplicates must still replay.
-- Optional `persist.py`:
-  - inside the lock, append each processed event, its stored response and the given-up seqs to SQLite (WAL);
-  - at boot, replay them to rebuild the state;
-  - this needs a persistent volume.
+- Ten minutes after SESSION_END, free working state once the buffer is empty. Keep stored responses for late duplicates.
+- `persist.py` appends each processed event, response bytes and any applied compiled ruleset to SQLite in WAL mode. Boot replay reconstructs state from those records. Use a persistent volume to preserve it across restarts.
 
 **Gate**
 - Load test: 5 sessions at once, each with a 30-request rush, an ooo wave and duplicates.
@@ -687,7 +671,7 @@ Lookup rules:
 | 400 | UNKNOWN_ACCOUNT | `account_id`, or an INTERNAL payee, is not in `config.accounts` |
 | 409 | PAYLOAD_MISMATCH | A known seq with a different payload (`received_at` ignored) |
 | 409 | STALE_SEQ | The night already moved past this seq without it |
-| 422 | COMPILATION_FAILED | **Never sent.** The service answers ACK and falls back (P10) |
+| 422 | COMPILATION_FAILED | An enabled rule in SESSION_START or RULES_UPDATE failed to compile |
 
 Neither 400s nor 409s are stored, and neither takes the seq's turn.
 
@@ -711,9 +695,8 @@ Night 0 cannot confirm any of these. Each one is isolated in one function.
 | # | Assumption | Where | Risk |
 |---|---|---|---|
 | A1 | Several matching rules: the most severe decision wins; reasons in evaluation order, de-duplicated, `NONE` dropped | `rules.combine()` | **High.** Affects decisions and reasons whenever 2 or more non-stop rules match |
-| A2 | On a gap timeout, give up every missing seq below the lowest buffered seq; force at 6.5 s | `session.arm_gap_timer()` | Low. Late copies come ≥ 4 s after give-up |
+| A2 | On a gap timeout, give up every missing seq below the lowest buffered seq. At 6.5 s, drain through the waiting request | `Session._arm_gap()`, `Session._drain()` | Low. Late copies come ≥ 4 s after give-up |
 | A3 | `received_at` is excluded from the duplicate comparison | `session.payload_key()` | Low |
-| A4 | Never send 422; answer ACK with a fallback | `compiler` | None. 422 is never the expected answer |
 | A5 | `received_at < ts`, or an account/customer mismatch, gives INVALID_FIELD | `validate` | Low. Valid events never trip it |
 | A6 | An INTERNAL transfer to its own account gives INVALID_FIELD | `validate` | Low |
 | A7 | A non-string `type` gives INVALID_FIELD, not UNKNOWN_TYPE | `validate` | Low |
@@ -743,7 +726,7 @@ Night 0 cannot confirm any of these. Each one is isolated in one function.
 - [ ] §2 – Same night gives the same responses (determinism) → ground rule 2, P10 cache
 - [ ] §3 – A new rule must see everything that already happened tonight → P7 (history survives updates)
 - [ ] §5 – `GET /health` → `{"status":"ok"}` 200, within 90 s → P1, P12
-- [ ] §5.1 – 200 with a valid body; 400/409 error bodies; 422 only on SESSION_START/RULES_UPDATE (never used) → P1, P2, P4
+- [ ] §5.1 – 200 with a valid body, 400/409 error bodies, and 422 only on SESSION_START or RULES_UPDATE → P1, P2, P4
 - [ ] §5.1 – Any other status, or a non-JSON body, fails → P1 (never 500)
 - [ ] §5.1 – No response within 8 s means a timeout and no money effect → P4 deadline
 - [ ] §6 – seq 1 is SESSION_START, seq N is SESSION_END; SESSION_START is sent alone → P3
@@ -792,5 +775,5 @@ Night 0 cannot confirm any of these. Each one is isolated in one function.
 - [ ] §1.6 Street Tip – The text decides; add nothing → P10 prompt
 - [ ] §1.7 – All conventions (names, numbers, open text, enums, types, boundaries, not/missing, lists, grouping, nothing extra, outcome words; "stop/block/reject/flag/allow" never used) → P10 prompt + goldens
 - [ ] §1.7 example – Night 0 R-1 and R-2 texts → their gold JSON → fixtures, P7 gate
-- [ ] §1.8 – Success means ACK; failure means 422 (we send ACK); a failed SESSION_START leaves no rules, so the default applies; a failed RULES_UPDATE keeps the previous rules; compiling counts toward 8 s → P10
+- [ ] §1.8 – Success returns ACK. Failure returns a cached 422. A failed start uses its configured default with no active rules. A failed update keeps the previous ruleset. Compiling counts toward 8 s → P10
 - [ ] §2 – Every keyword (event types, event fields, built-ins, all features, outcome words) → §4 whitelist, P7, P10

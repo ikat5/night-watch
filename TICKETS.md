@@ -108,6 +108,7 @@ Conventions:
     - analyst: ANALYST_VERDICT.
   - Any other type gets `UNKNOWN_TYPE`.
   - Any type except SESSION_START, on a session that was never started, gets `UNKNOWN_SESSION`.
+  - Reserve seq 1 for SESSION_START. A SESSION_START at any other seq gets `INVALID_FIELD`.
 - **Done when:** `type:"FOO"` gets `UNKNOWN_TYPE`, and a LOGIN on session "NOPE" gets `UNKNOWN_SESSION`.
 
 ### NW-08 · Customer block validation
@@ -195,18 +196,13 @@ Conventions:
 ### NW-12 · Session model and SESSION_START
 - **Phase:** P3 · **Depends:** NW-11 · **Spec:** PS §2, §6, §7.7, RL §1.8
 - **Build:**
-  - A global `sessions` dict. A global creation lock is used only while a session is created.
+  - Check and insert into the global `sessions` dict in a single event loop turn.
   - `Session` holds:
     - `config` and `ruleset`;
     - `accounts`, as `{id: {customer_id, available, frozen}}`;
-    - `next_seq`, `stored`, `buffer`, `given_up`, `history`;
-    - `holds`, `hold_used`, `fraud_payees`;
-    - an `asyncio.Lock`.
-  - SESSION_START:
-    - loads the accounts with their opening balances;
-    - stores the raw ruleset;
-    - sets `next_seq = 2`;
-    - answers ACK.
+    - `next_seq`, `stored`, `buffer`, `history`
+    - `holds`, `hold_used`, `fraud_payees`.
+  - SESSION_START loads opening balances, installs the ruleset and advances to seq 2. On compilation failure it uses the configured default and answers 422. On success it answers ACK.
 - **Done when:**
   - SESSION_START gets `ACK`.
   - Two identical SESSION_STARTs sent at the same moment create exactly one session, and both get `ACK`.
@@ -214,7 +210,7 @@ Conventions:
 ### NW-13 · Non-money events and history
 - **Phase:** P3 · **Depends:** NW-12 · **Spec:** PS §8.2, RL §1.6
 - **Build:**
-  - These types answer `ACK`: SESSION_END, RULES_UPDATE (raw ruleset stored for now), LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT.
+  - SESSION_END, LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD and ANALYST_VERDICT answer `ACK`. RULES_UPDATE answers `ACK` when compilation succeeds.
   - Their answers never carry `balance_after` or `facts`.
   - Every processed valid event is appended to `history`.
 - **Done when:** Night 0 seqs 1–5 and 7 get `ACK`, byte for byte.
@@ -246,22 +242,17 @@ Conventions:
 ### NW-16 · Reorder buffer and drain
 - **Phase:** P4 · **Depends:** NW-15 · **Spec:** PS §2.1, §6
 - **Build:**
-  - When `s > next_seq`, put the event in `buffer` with a Future.
-  - `drain()`: while `next_seq` is in `buffer`:
-    1. take the session lock;
-    2. process the event;
-    3. store the answer;
-    4. resolve its Future;
-    5. increment `next_seq`.
+  - Put each new event in `buffer` with a shared response future and a cutoff timer. Start any compilation.
+  - When the next sequence is ready, process the event, store its answer, advance `next_seq` and resolve the future in one event loop turn.
   - The HTTP handler awaits its Future.
 - **Done when:** for seqs 1, 2, 4, 3, with seq 3 sent 50 ms after seq 4 and both concurrent, the processing log shows 3 before 4 and both get answers.
 
 ### NW-17 · Gap timer and STALE_SEQ
 - **Phase:** P4 · **Depends:** NW-16 · **Spec:** PS §6.2, §8.4
 - **Build:**
-  - `arm_gap_timer()`: when `buffer` is not empty and `next_seq` is missing, wait `config.gap_timeout_ms`. Never hardcode it.
+  - When `buffer` has an event and `next_seq` is missing, wait `config.gap_timeout_ms`.
   - When the timer expires, give up **every** missing seq below the lowest buffered seq, then drain.
-  - A seq in `given_up`, or any seq below `next_seq` that is not in `stored`, gets 409 `ERR(STALE_SEQ)`.
+  - An unstored seq below `next_seq` gets 409 `ERR(STALE_SEQ)`.
 - **Done when:**
   - Seq 1, then seq 3: seq 3 is answered after about `gap_timeout_ms`. A late seq 2 then gets 409 `STALE_SEQ`.
   - Seq 1, then seq 7, with 2–6 lost: seq 7 is answered after about one timeout.
@@ -269,9 +260,9 @@ Conventions:
 ### NW-18 · 8-second guarantee
 - **Phase:** P4 · **Depends:** NW-17 · **Spec:** PS §5.1, §12
 - **Build:**
-  - A request that has waited 6.5 s forces give-up of every missing seq below its own, then drains.
-  - No request is ever left without an answer.
-- **Done when:** a stress scenario with repeated gaps never takes longer than 8 s for any request. The runner measures this.
+  - At 6.5 s from arrival, skip missing slots through the request's seq. Finish any pending compilation through that seq with 422 and drain the queue.
+  - Resolve concurrent duplicate requests from the same stored result.
+- **Done when:** repeated gaps and bursts of slow compiles still resolve within 8 s. Retries return identical answers and each money effect occurs once.
 
 ### NW-19 · Concurrent duplicates and buffered conflicts
 - **Phase:** P4 · **Depends:** NW-18 · **Spec:** PS §6
@@ -646,10 +637,10 @@ Conventions:
 ### NW-42 · LLM client
 - **Phase:** P10 · **Depends:** NW-41 · **Spec:** RL §1.8, PS §12
 - **Build:**
-  - `llm_compile(texts) -> list[rule]`: async Gemini (`google-genai`), temperature 0, JSON response schema.
-  - **One call per ruleset**, sending only the texts not already cached.
+  - Use an async OpenAI-compatible client, temperature 0 and JSON responses.
+  - Compile uncached texts in parallel as soon as the event arrives.
   - Concurrent requests for the same text share one in-flight task.
-  - Total budget 5.5 s. Retry once if time remains. Back off on 429.
+  - Budget 5 s per ruleset, with up to three calls per text including hedges and retries. The request cutoff may end that budget early.
   - Provider, model and key come from env vars.
 - **Done when:**
   - A live call compiles the Night 0 R-2 texts to the gold output.
@@ -670,31 +661,25 @@ Conventions:
     - values for `in`, `not_in`, `contains_any` are lists;
     - a whole-number float becomes an int; any other float is rejected.
   - Facts: any fact not in `keywords.py` becomes `UNDEFINED:`.
-  - Grounding:
-    - every number in the output appears as digits in the text;
-    - every string appears in the text, or is a published enum value;
-    - the window N of a `_<N>m` feature appears in the text;
-    - on failure, retry once.
+  - Require whole signed numbers in the text, exact quoted values or phrases naming enums for the field. The window N of a `_<N>m` feature must also appear as a whole number.
 - **Done when:** unit tests show every class of bad output being rejected or repaired.
 
 ### NW-44 · Compile cache and failure policy
 - **Phase:** P10 · **Depends:** NW-43 · **Spec:** RL §1.8, PS §2, §8.4
 - **Build:**
-  - A global cache keyed by the exact rule text, seeded from `fixtures/compiled.json`. New entries are appended to `data/compiled_cache.json`.
-  - **Never answer 422.** Always answer `ACK`.
-  - Keep every rule that compiled and validated.
-  - RULES_UPDATE with nothing compiled: keep the previous ruleset.
-  - SESSION_START with nothing compiled: no rules, so the default applies.
-  - A duplicate gets the stored `ACK`.
+  - Cache validated translations by exact rule text and seed the cache from `fixtures/compiled.json`.
+  - Return `ACK` when every enabled rule compiles.
+  - If any enabled rule fails to compile, consume the event's seq and store the 422 `COMPILATION_FAILED` response for duplicates.
+  - A failed RULES_UPDATE keeps the previous ruleset. A failed SESSION_START uses its configured default with no active rules.
 - **Done when:**
   - A repeated ruleset is a cache hit in under 50 ms.
   - With the LLM forced down:
-    - SESSION_START gets `ACK`, and later money events use the default;
-    - RULES_UPDATE gets `ACK`, and the old rules stay live.
+    - SESSION_START gets 422, and later money events use the default.
+    - RULES_UPDATE gets 422, and the old rules stay live.
 
 ### NW-45 · Compiler goldens
 - **Phase:** P10 · **Depends:** NW-44 · **Spec:** RL §1.7
-- **Build:** `tests/unit/test_compiler.py -m live` holds about 25 paraphrase texts, each with the expected JSON. Together they cover:
+- **Build:** `tests/test_live_compile.py` runs the live paraphrase tests against their expected JSON. Together they cover:
   - outcome first vs last;
   - one sentence vs two;
   - every boundary phrase;
@@ -750,8 +735,8 @@ Conventions:
 ### NW-49 · (Optional) SQLite persistence
 - **Phase:** P11 · **Depends:** NW-48 · **Spec:** PS §5.1, §12
 - **Build:**
-  - Inside the session lock, append each processed event, its stored answer and the given-up seqs to SQLite in WAL mode.
-  - At boot, replay them to rebuild the state.
+  - Append each processed event, its response bytes and any applied compiled ruleset to SQLite in WAL mode.
+  - At boot, replay the recorded outcomes to rebuild the state.
   - This needs a persistent volume.
 - **Done when:** after a kill and restart mid-night, balances, holds, freezes, duplicates and `next_seq` are all intact.
 - **Gate P11:** NW-46…NW-48 are green. NW-49 only if time allows.

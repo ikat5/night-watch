@@ -4,6 +4,8 @@ import json
 
 from conftest import ACK, Night, customer, post, rule, run, ts
 
+COMPILE_FAILED = (422, {"error": "COMPILATION_FAILED"})
+
 
 # --- P1 foundation ------------------------------------------------------------------------
 
@@ -157,6 +159,24 @@ def test_concurrent_session_start_creates_one_session():
     async def go(c):
         return await asyncio.gather(post(c, n.start), post(c, n.start))
     assert run(go) == [(200, ACK), (200, ACK)]
+
+
+def test_session_start_is_reserved_for_seq_one():
+    n = Night(default=("HOLD", "ACCOUNT_TAKEOVER"))
+    transfer = n.transfer(1, 100)
+    late_start = dict(n.start, seq=2, ts=ts(1), received_at=ts(1))
+
+    async def go(c):
+        invalid = (400, {"error": "INVALID_FIELD"})
+        assert await post(c, late_start) == invalid
+        assert await post(c, transfer) == (400, {"error": "UNKNOWN_SESSION"})
+        assert await post(c, n.start) == (200, ACK)
+        assert await post(c, dict(transfer, seq=1)) == invalid
+        assert await post(c, late_start) == invalid
+        status, body = await post(c, transfer)
+        assert status == 200 and body["decision"] == "HOLD" and body["balance_after"] == 79900
+
+    run(go)
 
 
 # --- P4 ordering / idempotency ------------------------------------------------------------------
@@ -348,17 +368,24 @@ def test_rules_update_replaces_and_history_survives():
     assert b["matched_rules"] == ["R-U"] and b["facts"] == {"f.failed_logins_60m": 2}
 
 
-def test_failed_update_keeps_previous_rules():
+def test_partially_compiled_update_keeps_previous_rules():
     r = rule("T-keep", {"fact": "event.amount", "op": "gte", "value": 1}, "HOLD", rid="R-K")
+    replacement = rule("T-replace", {"all": []}, "DECLINE", rid="R-NEW")
+    failed = {"id": "R-X", "priority": 1, "enabled": True, "text": "uncompilable text never cached"}
     n = Night(rules=[r])
+    upd = n.ev("RULES_UPDATE", 1, rules={"version": "2", "default": {"decision": "DECLINE", "reason": "NONE"},
+                                      "rules": [replacement, failed]})
 
     async def go(c):
-        await post(c, n.start)
-        upd = await post(c, n.ev("RULES_UPDATE", 1, rules={"version": "2", "default": {"decision": "APPROVE", "reason": "NONE"},
-                                                          "rules": [{"id": "R-X", "priority": 1, "enabled": True, "text": "uncompilable text never cached"}]}))
-        return upd, await post(c, n.transfer(2, 100))
-    upd, (_, b) = run(go)
-    assert upd == (200, ACK) and b["matched_rules"] == ["R-K"]
+        assert await post(c, n.start) == (200, ACK)
+        assert await post(c, upd) == COMPILE_FAILED
+        status, body = await post(c, n.transfer(2, 100))
+        assert status == 200 and body["decision"] == "HOLD" and body["matched_rules"] == ["R-K"]
+        assert await post(c, dict(upd, received_at=ts(2))) == COMPILE_FAILED
+        conflict = _mutate(upd, "rules.version", "different")
+        assert await post(c, conflict) == (409, {"error": "PAYLOAD_MISMATCH"})
+
+    run(go)
 
 
 # --- P7 Night 0 style features through the API ----------------------------------------------------
@@ -534,14 +561,14 @@ def test_internal_to_own_account_and_capacity_zero():
 def test_forced_exception_is_json_not_500(monkeypatch):
     import app.main
 
-    async def boom(_ev):
+    async def boom(_ev, _arrived_at):
         raise RuntimeError("boom")
     monkeypatch.setattr(app.main, "handle", boom)
     s, b = run(lambda c: post(c, Night().start))
     assert (s, b) == (400, {"error": "INVALID_FIELD"})
 
 
-def test_slow_compile_is_capped(monkeypatch):
+def test_slow_start_uses_only_configured_default(monkeypatch):
     from app import compiler as comp
     cached = rule("T-slow-ok", {"fact": "event.amount", "op": "gte", "value": 1}, "HOLD", rid="R-OK")
     slow = {"id": "R-SLOW", "priority": 1, "enabled": True, "text": "slow text never cached"}
@@ -550,19 +577,61 @@ def test_slow_compile_is_capped(monkeypatch):
         await asyncio.sleep(30)
     monkeypatch.setattr(comp, "_llm", slow_llm)
     monkeypatch.setattr(comp, "COMPILE_BUDGET_S", 0.6)
-    n = Night(rules=[cached, slow])
-    upd = {"version": "2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": [slow]}
+    n = Night(rules=[cached, slow], default=("DECLINE", "CARD_TESTING"))
 
     async def go(c):
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        start = await post(c, n.start)
-        took = loop.time() - t0
-        u = await post(c, n.ev("RULES_UPDATE", 1, rules=upd))
-        return start, took, u, await post(c, n.transfer(2, 100))
-    start, took, u, (_, b) = run(go)
-    assert start == (200, ACK) and took < 1.5 and u == (200, ACK)
-    assert b["matched_rules"] == ["R-OK"]   # SESSION_START kept the rule that compiled; update kept it
+        starts = await asyncio.wait_for(asyncio.gather(post(c, n.start), post(c, n.start)), 1.5)
+        assert starts == [COMPILE_FAILED, COMPILE_FAILED]
+        status, body = await post(c, n.transfer(1, 100))
+        assert status == 200 and body["decision"] == "DECLINE"
+        assert body["reason_codes"] == ["CARD_TESTING"] and body["matched_rules"] == []
+        assert body["balance_after"] == 80000
+
+    run(go)
+
+
+def test_cutoff_drains_slow_update_burst_and_caches_money_response(monkeypatch):
+    from app import compiler, session
+
+    started = set()
+
+    async def slow_llm(text, timeout):
+        started.add(text)
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(compiler, "_llm", slow_llm)
+    monkeypatch.setattr(session, "FORCE_AFTER_S", 0.2)
+    n = Night(gap_ms=1500)
+    missing = n.login(1, False)
+    updates = []
+    for i in range(2, 7):
+        entry = {"id": "R-SLOW", "priority": 1, "enabled": True, "text": f"slow burst rule {i}"}
+        updates.append(n.ev("RULES_UPDATE", i, rules={"rules": [entry]}))
+    debit = n.transfer(7, 100)
+    hold_rule = rule("T-burst-ready", {"all": []}, "HOLD", rid="R-READY")
+    ready = n.ev("RULES_UPDATE", 8, rules={"rules": [hold_rule]})
+    hold = n.transfer(9, 200)
+
+    async def go(c):
+        assert await post(c, n.start) == (200, ACK)
+        events = [hold, ready, debit, *reversed(updates)]
+        responses = await asyncio.wait_for(asyncio.gather(*(c.post("/decide", json=e) for e in events)), 1)
+        held, update, approved, *failed = responses
+        assert (update.status_code, update.json()) == (200, ACK)
+        assert [(r.status_code, r.json()) for r in failed] == [COMPILE_FAILED] * len(updates)
+        assert approved.status_code == 200 and approved.json()["balance_after"] == 79900
+        assert approved.json()["decision"] == "APPROVE" and approved.json()["matched_rules"] == []
+        assert held.status_code == 200 and held.json()["balance_after"] == 79700
+        assert held.json()["decision"] == "HOLD" and held.json()["matched_rules"] == ["R-READY"]
+        assert await post(c, missing) == (409, {"error": "STALE_SEQ"})
+        for event, original in zip(events, responses):
+            duplicate = await c.post("/decide", json=event)
+            assert (duplicate.status_code, duplicate.content) == (original.status_code, original.content)
+        _, later = await post(c, n.transfer(10, 100))
+        assert later["balance_after"] == 79600
+
+    run(go)
+    assert started == {ev["rules"]["rules"][0]["text"] for ev in updates}
 
 
 def test_session_cleanup_keeps_stored(monkeypatch):
@@ -632,55 +701,72 @@ def test_fuzz_never_500():
 
 # --- NW-49 persistence: a restart rebuilds every night from the event log ------------------------
 
-def test_restart_replays_event_log():
-    from app import persist
+def test_restart_replays_event_log(monkeypatch):
+    from app import compiler, persist
     from app import session as S
     hold = rule("T-persist", {"fact": "event.amount", "op": "gte", "value": 15000}, "HOLD", rid="R-P")
     n = Night(rules=[hold])
     e2, e3 = n.transfer(1, 15000), n.login(2, False)
+    uncached = {"id": "R-FAIL", "priority": 1, "enabled": True, "text": "never cached before restart"}
+    update = n.ev("RULES_UPDATE", 3, rules={"rules": [uncached]})
 
     async def before(c):
         await post(c, n.start)
-        return await post(c, e2), await post(c, e3)
-    r2, _ = run(before)
+        debit = await post(c, e2)
+        await post(c, e3)
+        assert await post(c, update) == COMPILE_FAILED
+        return debit
+    r2 = run(before)
     stored = dict(S.sessions[n.sid].stored)
 
+    monkeypatch.delitem(compiler._cache, hold["text"])
+    monkeypatch.setitem(compiler._cache, uncached["text"], {
+        "when": {"all": []}, "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+        "stop": False,
+    })
     S.sessions.clear()  # simulate a process restart
     asyncio.run(persist.replay())
-    assert S.sessions[n.sid].stored == stored and S.sessions[n.sid].next_seq == 4
+    assert S.sessions[n.sid].stored == stored and S.sessions[n.sid].next_seq == 5
+    assert [r["id"] for r in S.sessions[n.sid].ruleset["rules"]] == ["R-P"]
 
     async def after(c):
         dup = await post(c, e2)
-        verdict = await post(c, n.ev("ANALYST_VERDICT", 3, ref_seq=2, verdict="FRAUD"))
-        nxt = await post(c, n.transfer(4, 1000))
+        assert await post(c, update) == COMPILE_FAILED
+        verdict = await post(c, n.ev("ANALYST_VERDICT", 4, ref_seq=2, verdict="FRAUD"))
+        nxt = await post(c, n.transfer(5, 1000))
         return dup, verdict, nxt
     dup, verdict, (_, b) = run(after)
     assert dup == r2 and verdict == (200, ACK)
     assert b["balance_after"] == 79000  # hold rebuilt, released by FRAUD, then 1000 out
 
 
-def test_late_fill_adds_rule_after_llm_recovers(monkeypatch):
+def test_late_compilation_requires_a_new_update_to_activate(monkeypatch):
     from app import compiler as comp
-    calls = {"n": 0}
+    from app import session
+
+    ready = asyncio.Event()
 
     async def flaky_llm(text, timeout):
-        calls["n"] += 1
-        if calls["n"] <= 3:  # the whole first budget fails
-            raise RuntimeError("down")
+        await ready.wait()
         return {"when": {"fact": "event.amount", "op": "gte", "value": 1},
                 "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
     monkeypatch.setattr(comp, "_llm", flaky_llm)
-    monkeypatch.setattr(comp, "COMPILE_BUDGET_S", 0.8)  # above the 0.5 s minimum a call needs
+    monkeypatch.setattr(session, "FORCE_AFTER_S", 0.15)
     late = {"id": "R-LATE", "priority": 1, "enabled": True, "text": "late rule: amount at least 1 Taka"}
     n = Night(rules=[late])
 
     async def go(c):
-        await post(c, n.start)
-        first = await post(c, n.transfer(1, 100))     # rule not compiled yet
-        await asyncio.sleep(0.4)
-        return first, await post(c, n.transfer(2, 100))
-    (_, first), (_, second) = run(go)
-    assert first["matched_rules"] == [] and second["matched_rules"] == ["R-LATE"]
+        assert await post(c, n.start) == COMPILE_FAILED
+        ready.set()
+        await asyncio.wait_for(asyncio.shield(comp._inflight[late["text"]]), 1)
+        _, before = await post(c, n.transfer(1, 100))
+        assert before["decision"] == "APPROVE" and before["matched_rules"] == []
+        assert await post(c, n.ev("RULES_UPDATE", 2, rules={"rules": [late]})) == (200, ACK)
+        _, after = await post(c, n.transfer(3, 100))
+        assert after["decision"] == "HOLD" and after["matched_rules"] == ["R-LATE"]
+        assert await post(c, n.start) == COMPILE_FAILED
+
+    run(go)
 
 
 def test_hedge_beats_slow_call(monkeypatch):

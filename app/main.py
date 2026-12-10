@@ -1,8 +1,8 @@
 """HTTP layer: GET /health and POST /decide (PS §5)."""
+import asyncio
 import json
 import logging
 import os
-import time
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -57,7 +57,8 @@ async def health():
 
 @app.post("/decide")
 async def decide(request: Request):
-    start = time.monotonic()
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     body = await request.body()
     if len(body) > MAX_BODY:
         return _json(*err(400, "MALFORMED_JSON"))
@@ -68,10 +69,10 @@ async def decide(request: Request):
     if not isinstance(ev, dict):
         return _json(*err(400, "MALFORMED_JSON"))
     try:
-        status, out = await handle(ev)
+        status, out = await handle(ev, start)
     except Exception:  # never answer 500 (PS §5.1)
         log.exception("unhandled error")
         status, out = err(400, "INVALID_FIELD")
     log.info("sid=%s seq=%s type=%s status=%s ms=%d", ev.get("session_id"), ev.get("seq"),
-             ev.get("type"), status, (time.monotonic() - start) * 1000)
+             ev.get("type"), status, (loop.time() - start) * 1000)
     return _json(status, out)
