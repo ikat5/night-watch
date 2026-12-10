@@ -150,6 +150,16 @@ def test_validator_grounding_and_repair():
         compiler.normalize(dict(raw, then={"decision": "BLOCK", "reason": "NONE"}), text)
 
 
+def test_validator_rejects_reserved_keyword_typos():
+    text = "Hold it when failed logins or risk score is at least 2."
+    base_then = {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}
+    for typo in ("f.failed_login_45m", "event.customer.home", "txn.nope", "account.nope", "counterparty.nope"):
+        with pytest.raises(compiler.CompileError):
+            compiler.normalize({"when": {"fact": typo, "op": "gte", "value": 2}, "then": base_then, "stop": False}, text)
+    got = compiler.normalize({"when": {"fact": "risk.score", "op": "gte", "value": 2}, "then": base_then, "stop": False}, text)
+    assert got["when"]["fact"] == "UNDEFINED:risk.score"
+
+
 def test_validator_whole_float_single_value_becomes_int():
     text = "Hold it when the amount is 50000 Taka or is one of these: 7."
     raw = {"then": {"decision": "HOLD", "reason": "NONE"}, "stop": False}

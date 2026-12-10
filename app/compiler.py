@@ -62,6 +62,7 @@ ENUM_WORDS = {
 }
 QUOTED = re.compile(r'"([^"]*)"')
 NUMBER = re.compile(r"(?<![\w.+-])(?<![0-9],)[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?![\w+-]|[.,][0-9])")
+RESERVED_FACT_PREFIXES = ("f.", "event.", "txn.", "account.", "counterparty.")
 
 _cache = {}
 _inflight = {}
@@ -154,6 +155,8 @@ def _check_cond(c, text, numbers, strings, depth=1):
             or not isinstance(op, str) or op not in OPS):
         raise CompileError("bad leaf")
     if fact not in KNOWN_FACTS and not fact.startswith("UNDEFINED:"):
+        if fact.startswith(RESERVED_FACT_PREFIXES):
+            raise CompileError(f"unknown keyword {fact!r}")
         fact = "UNDEFINED:" + fact
     m = re.search(r"_(\d+)m(?:_inc)?$", fact)
     if m and m.group(1) not in numbers:
@@ -248,7 +251,7 @@ HOW THE DESK SPEAKS (follow exactly):
 - Grouping: "both ... and ...", "all of these: ...", "N things: ..." -> all. "either ... or ...", "any one of these: ..." -> any.
 - Outcome: "approve it" -> APPROVE; "hold it (for the analysts)" -> HOLD; "decline it" -> DECLINE. Reason phrases: "as an account takeover", "as mule activity", "as a social engineering scam", "as card testing", "as a dormant reactivation", "with no fraud reason" -> NONE. "freeze the account" -> freeze true, otherwise false. "don't check any further rules" -> stop true; "keep checking the rest" -> stop false.
 - Translate LITERALLY. The reason code or memo may hint at a purpose; ignore it and enforce the text exactly, even if it looks like a mistake. Add NO condition that is not said.
-- If the text mentions something no keyword defines (a risk score, a count over a window not listed, etc.), use the fact "UNDEFINED:<short words>" with the stated op and value.
+- NEVER invent keyword names starting with f., event., txn., account., or counterparty. (only use exact keywords listed below). If the text mentions something no keyword defines (a risk score, a count over a window not listed, etc.), ALWAYS use the fact "UNDEFINED:<short words>" with the stated op and value.
 
 NEAR-TWIN KEYWORDS (choose by exact meaning): f.failed_25m vs f.failed_logins_20m/30m/45m/60m (customer) vs f.dev_fail_30m (device); f.out_cnt_60m vs f.out_count_10m/15m/20m/25m/30m; f.out_sum_30m (earlier only) vs f.out_sum_30m_inc (this event included); f.senders_to_cp_60m (this transfer included) vs f.payers_60m (earlier only); f.cp_senders_30m vs f.senders_15m; f.card_max_30m (earlier only) vs f.card_max_120m (included); f.card_30m / f.card_cnt_5m / f.card_count_10m / f.card_txn_15m / f.small_card_10m; f.cash_count_60m (same customer) vs f.cashouts_10m (same account); f.last_memo (transfers) vs f.last_out_memo (transfers and cash-outs); f.mins_since_fail (failed login) vs f.mins_since_login (successful login).
 
