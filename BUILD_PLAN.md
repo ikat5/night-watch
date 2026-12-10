@@ -1,314 +1,796 @@
-# Night Watch: Incremental Master Build Plan (v2, merged)
+# Night Watch: Incremental Master Build Plan (v3, audited)
 
-RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01. Sources: Night_Watch_Problem_Statement.pdf (PS), Night_Watch_Rule_Language.pdf (RL), Night_Watch_Night_0.json. Build one phase at a time; do not move on until its gate is green.
+RUET CSE Fest 2K27, Byte City AI Hackathon, Mission 01.
 
-## 0. Comparison: what v2 takes from each plan
-| Topic | Plan A | Plan B | v2 decision | Why |
-|---|---|---|---|---|
-| Phase structure | 11 phases, curl checks | 12 phases, gates, report | **B's 12 phases and gates** | Easier to verify step by step |
-| Language | Python | Go | **Python 3.12 + FastAPI** | Team choice. Unbounded ints (RL §1.4 "may exceed 32 bits"). Fastest in 4 h |
-| Compiler | LLM + validator | Deterministic parser | **LLM + strict validator + cache + fixtures** | Team choice. Hidden nights use new free wording (RL §1.7) |
-| 422 COMPILATION_FAILED | Never | Send it on failure | **Never.** Return ACK and keep the rules that compiled | PS §8.4: 422 is "Never the expected answer" |
-| Persistence | In-memory | PostgreSQL | **In-memory, plus an optional SQLite append log replayed at boot** | Restart safety for about 50 lines |
-| Rate limiting | None | "Where appropriate" | **None** | Grader bursts of about 30 must never be throttled |
-| Event types | 14 (wrong) | 15 | **15** | PS §7.3 |
-| Duplicate compare | Ignores `received_at` | Whole payload | **Ignore `received_at`** | It varies with network delay, and no step uses it |
-| bool vs int | Strict | Not mentioned | **Strict everywhere** | RL §1.4. In Python `True == 1` |
-| Feature when the current event lacks the key | `null` | Not mentioned | **`null`** | RL §1.6 item 3 |
-| `facts` set | All enabled rules, even after a stop | Enabled rules | **All enabled rules, including after a stop; defined keywords only** | PS §8.2 |
-| Multi-rule combine | Most severe decision | Not specified | **Most severe decision; reasons in evaluation order, de-duplicated** (assumption) | PS §10.2 step 6 |
-| Test tooling | `replay.py` + pytest | Runner with report | **One scenario runner with a report; also replays Night 0** | Combines both |
-| 404/405, graceful shutdown | No | Yes | **Yes** | Comes free with FastAPI |
+**Sources**
+- `Night_Watch_Problem_Statement.pdf` (PS)
+- `Night_Watch_Rule_Language.pdf` (RL)
+- `Night_Watch_Night_0.json`
 
-## 1. Ground rules for every phase
-1. Enforce the published rules exactly. Add no fraud checks of your own.
-2. Run 1 process with 1 uvicorn worker. All state is in memory.
-3. Isolate sessions completely. The only global object is the compile cache, a pure function of the rule text.
-4. Process events in seq order under a per-session lock. Different sessions run in parallel.
-5. Answer every request in under 8 s, including buffered events and compiling.
-6. Memo, names and other free text are data. Never execute them and never send them to the LLM.
-7. Never hardcode Night 0 answers.
+**How to use this plan.** Build one phase at a time. Do not move on until that phase's gate is green. Appendix A maps every clause of both PDFs to the phase that implements it. Tick it off during the build.
+
+> **Missing document.** PS p.4 says: "Rules of conduct and the submission form are in the companion document **Night Watch Participant Guidelines**. Read both before you start."
+>
+> That PDF is **not** in this folder and has not been read. Get it and check it for restrictions before submitting. It may cover AI/API use, hosting, repo rules or the video.
+
+---
+
+## 0. Plan comparison (v2 merge) and v3 audit fixes
+
+### v2 merge decisions
+
+| Topic | v2/v3 decision | Why |
+|---|---|---|
+| Phases | B's 12 phases, each with a gate | Verify step by step |
+| Language | Python 3.12 + FastAPI | Unbounded ints (RL §1.4: numbers "may exceed 32 bits") |
+| Compiler | LLM + strict validator + cache + fixtures | Team choice. Hidden nights use new wording (RL §1.7) |
+| 422 | Never sent. Answer ACK and keep the rules that compiled | PS §8.4: 422 is "never the expected answer" |
+| Persistence | In memory. SQLite append log optional | Restart safety without Postgres |
+| Rate limiting | None | The grader bursts about 30 requests (PS §12) |
+| Duplicate compare | Ignore `received_at` | PS §7.2: it varies, and no step uses it |
+| bool vs int | Strict everywhere | RL §1.4, and Python treats `True == 1` |
+
+### v3 audit fixes (what changed after the line-by-line check)
+
+1. **Gap timer could break 8 s.** With one 1.5 s wait per missing seq, 5 consecutive lost seqs take 7.5 s.
+   - Fix: on expiry, give up **every** missing seq below the lowest buffered seq.
+   - Add a hard rule: a request that has waited 6.5 s forces give-up of every gap below it.
+   - (P4)
+2. **The handler's safety timeout had no defined answer.** Fix: the forced give-up above means every request gets a real answer. (P4)
+3. **Concurrent SESSION_START race.** Session creation now takes a global creation lock. (P3)
+4. **LLM rate limits.** Several nights start at once, and free tiers allow few requests per minute. Fix (P10):
+   - compile **one call per ruleset** (all uncached rules in one prompt);
+   - de-duplicate in-flight compiles of the same text;
+   - use an async client;
+   - retry with backoff inside the budget;
+   - use a paid key with a spend cap.
+5. **The compiler lacked these guards (P10):**
+   - a near-twin keyword list;
+   - value grounding (every number and quoted string in the output must appear in the text);
+   - the RL Street Tip ("enforce the text exactly, even when it looks like a mistake");
+   - the Night 0 lesson that "a transfer to a payee they have never paid before" is **one** keyword (`counterparty.is_new`), not `event.type eq TRANSFER` plus `is_new`.
+6. **The `event.*` whitelist was not listed.** It is now explicit, with 36 paths. (§4)
+7. **"Latest" features differ.** Two kinds behave differently:
+   - `mins_since_fail` and `mins_since_login`: **filter first** (by `success`), then take the latest event.
+   - `last_memo`, `last_out_memo`, `last_reset_method`, `new_device`: take the **latest event first**; if it lacks the field, the result is null.
+   - (P7)
+8. **Missing-key cases are now explicit (P7):**
+   - MFS_CASHOUT, CARD_TXN and BILL_PAY have no `device_id`, so the `f.dev_*` features are null on them.
+   - CARD_TXN and BILL_PAY have no `geo`, so `txn.geo_is_home` is missing on them.
+   - `memo: ""` counts as present.
+9. **Response details (P5/P6):**
+   - Money-in also gets `balance_after` and `explanation`.
+   - When the engine is reached with no enabled rules, `facts` is `{}`.
+   - A non-money event never gets `balance_after`.
+10. **A verdict acts only on a stored *final* HOLD.** A HOLD that capacity turned into APPROVE has no effect. (P9)
+11. **Validation additions (P2):**
+    - a non-string `type` gives INVALID_FIELD;
+    - a non-string `memo` gives INVALID_FIELD;
+    - non-negative ints in the customer block and config;
+    - an INTERNAL transfer to its own account gives INVALID_FIELD (assumption);
+    - the request `Content-Type` is ignored.
+12. **A seq below `next_seq` that is neither stored nor given up** (defensive case) gets 409 STALE_SEQ. (P4)
+13. **400 and 409 answers are never stored.** A resend is validated again. (P4)
+14. **The compile cache is written to disk,** so the same text compiles the same way after a restart. (P10/P11)
+15. **The PS §4 deadline:** no redeploys **and no commits** after 10:00 PM. (P12)
+16. **Uptime:** set the host restart policy to "always". Health answers within 90 s. (P12)
+
+---
+
+## 1. Ground rules (apply in every phase)
+
+1. Enforce the published rules **exactly**. Add no fraud checks, risk scores or thresholds of your own (RL Street Tip; PS §11.1: "Declining everything scores 0").
+2. **Be deterministic.** The same night must always give the same responses (PS §2). Cache compiles, use temperature 0, and use no randomness and no wall clock in decisions. Only `ts` drives time-based logic; `received_at` and the server clock never do.
+3. Run one process and one uvicorn worker. All night state lives in memory.
+4. **Isolate sessions.** Nothing carries over between `session_id`s (PS §2, §6). The only global object is the compile cache, a pure function of the text.
+5. Process events in seq order under a per-session `asyncio.Lock`. Different sessions run concurrently. Blocking I/O (LLM calls) is async or runs in a thread.
+6. Every `/decide` call is answered in under 8 s, including held-back events and compiling (PS §12).
+7. Memo, names, merchant and biller text are untrusted **data** (PS §7.4). Never execute them, never send them to the LLM, never log them.
+8. Never hardcode Night 0 answers (PS §14).
+
+---
 
 ## 2. Layout
+
 ```
-app/main.py      /health, /decide, raw parse, error envelope, 404/405, no 500
-app/validate.py  400 codes
-app/session.py   state, idempotency, reorder buffer, gap timer, drain
-app/ledger.py    money, holds, freeze, capacity, verdicts, INTERNAL
-app/rules.py     operators, ordering, combine(), facts echo, explanation
-app/features.py  event.* whitelist, 8 built-ins, all f.* keywords
-app/compiler.py  LLM compile, validator, cache, fixture seed
-app/persist.py   (optional) SQLite append log + boot replay
-fixtures/compiled.json   text -> compiled rule
-tests/runner.py  scenario runner + report;  tests/scenarios/pNN_*.json;  tests/unit/
+app/main.py       /health, /decide, raw parse, error envelope, 404/405, never 500
+app/validate.py   400 codes
+app/session.py    state, creation lock, idempotency, reorder buffer, gap timer, drain
+app/ledger.py     money in/out, holds, freeze, capacity, verdicts, INTERNAL
+app/rules.py      operators, ordering, combine(), facts echo, explanation
+app/features.py   event.* whitelist, 8 built-ins, every f.* keyword
+app/compiler.py   LLM compile (one call per ruleset), validator, cache (+ disk), fixtures
+app/persist.py    (optional) SQLite append log + boot replay
+fixtures/compiled.json   rule text -> compiled rule (Night 0 gold + test texts)
+tests/runner.py          scenario runner + report; reads Night 0 format
+tests/scenarios/pNN_*.json, tests/unit/test_*.py, tests/fixtures/night_0.json
+requirements.txt (pinned), .env.example, .gitignore, Dockerfile, README.md
 ```
 
-## 3. Phases (each ends with a gate; do not move on until it is green)
-In the tables, `ACK` means the exact body `{"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}`.
+Run: `uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1`
 
-**P1. API foundation**
-- Build:
-  - `GET /health` returns 200 `{"status":"ok"}`.
-  - `POST /decide` parses the raw body. Do not use pydantic: FastAPI's auto-422 breaks the error contract.
-  - Errors use the envelope `{"error":CODE}`.
-  - A global crash handler returns JSON.
-  - Logs contain no payloads. `PORT` comes from env.
-  - Write the first `tests/runner.py`.
-- Checks:
-  - `/health` → 200.
-  - `xx` → 400 MALFORMED_JSON.
-  - Empty body → 400 MALFORMED_JSON.
-  - `[1]` → 400 MALFORMED_JSON.
-  - `GET /nope` → 404.
-  - `GET /decide` → 405.
+Shorthand used in the phases:
+- `ACK` is the exact body `{"decision":"ACK","reason_codes":["NONE"],"matched_rules":[],"actions":[]}`.
+- `ERR(c)` is `{"error":"c"}`.
 
-**P2. Validation (7 marks)**
-- Build, in this order:
-  1. MALFORMED_JSON.
-  2. Envelope fields: absent or null → MISSING_FIELD; wrong type → INVALID_FIELD. Check `seq` with `type(x) is int` and require it to be ≥ 1.
-  3. UNKNOWN_TYPE (15 types).
-  4. Timestamps must match `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$` and be a real date. `received_at < ts` → INVALID_FIELD.
-  5. UNKNOWN_SESSION.
-  6. Per-type required fields (PS §7.3):
-     - `memo` is optional.
-     - The `first_seen` key is required, but null is allowed.
-     - The customer block needs 7 fields.
-     - Enums: `segment`, `age_band`, `rail`, `entry_mode`, `verdict`.
-     - `amount` is an int > 0.
-     - `first_seen` is `YYYY-MM-DD` or null.
-  7. UNKNOWN_ACCOUNT for the account, or for an INTERNAL payee. An account/customer mismatch → INVALID_FIELD.
-  8. Ignore extra fields. A 400 does not change state and does not take the seq's turn.
-- Checks:
-  - Each of the 15 valid fixtures → 200.
-  - Missing `session_id`, `seq` or `customer.home_geo`, and `amount: null` → MISSING_FIELD.
-  - `amount` 0, -100, "15000", 15000.5 or true; `seq: true`; `rail: "SWIFT"`; a bad `ts`; `success: "yes"` → INVALID_FIELD.
-  - `type: "FOO"` → UNKNOWN_TYPE.
-  - Session "NOPE" → UNKNOWN_SESSION.
-  - Account A-999 → UNKNOWN_ACCOUNT.
-  - `memo` absent or null, `first_seen` null, an extra field → 200.
-  - A 400 at seq 3 followed by a valid seq 3 → processed normally.
+---
 
-**P3. Sessions and isolation (6 marks)**
-- Build:
-  - Per-session state: config, ruleset, accounts, `next_seq`, stored, buffer, given_up, history, holds, hold_used, fraud_payees, lock.
-  - SESSION_START loads the accounts.
-  - Non-money events → ACK.
-  - Every processed event goes into history.
-- Checks:
-  - SESSION_START → ACK.
-  - Unknown session → 400.
-  - S-001 and S-002 with the same `A-1` stay independent, also when driven in parallel.
+## 3. Phases
 
-**P4. Ordering and idempotency (Out-of-order 12, Idempotency 9)**
-- Build:
-  - Arrival handling:
-    - stored with the same `payload_key` (canonical JSON without `received_at`) → replay the stored response;
-    - stored with a different payload → 409 PAYLOAD_MISMATCH;
-    - buffered with the same payload → share the Future; with a different payload → 409;
-    - given_up → 409 STALE_SEQ;
-    - otherwise buffer it and drain.
-  - Gap timer: wait `config.gap_timeout_ms` for each gap (`arm_gap_timer()`).
-  - The handler gives up waiting at 7.5 s.
-- Checks:
-  - 1-2-3-4 → all processed.
-  - 4 before 3 (50 ms apart) → processed 3 then 4.
-  - Duplicate → identical response, even when only `received_at` changed.
-  - Changed `geo` → 409 PAYLOAD_MISMATCH.
-  - 1 then 3 → seq 3 answered after about the gap timeout; then seq 2 → 409 STALE_SEQ.
-  - 5 concurrent copies of the same seq → 1 state change.
-  - Two sessions with gaps → neither blocks the other.
+### P1. API foundation
+**Build**
+- `GET /health` returns 200 `{"status":"ok"}`.
+- `POST /decide` reads raw bytes and runs `json.loads`. Do not use a pydantic body: FastAPI's automatic 422 would break the error contract.
+- Ignore the request `Content-Type`.
+- Every response is `application/json`.
+- A global exception handler means no 500, no HTML and no stack trace.
+- Logs carry the session id, seq, type, status and latency only. No payloads.
+- Write the first version of `tests/runner.py` (§5).
 
-**P5. Ledger core (Ledger 10, Concurrency 12)**
-- Build:
-  - Steps 1, 2, 3 and 7 of PS §10.2. The rule engine is stubbed to `ruleset.default`.
-  - Money-in credits, even a frozen account, and returns APPROVE ["NONE"].
-  - Frozen → DECLINE ["ACCOUNT_FROZEN"].
-  - Insufficient funds → DECLINE ["INSUFFICIENT_FUNDS"], with no facts.
-  - APPROVE debits; HOLD reserves; DECLINE changes nothing.
-  - Always set `balance_after` and `explanation`.
-- Checks, starting from 80000:
+**Gate**
 
-  | Event | Result | `balance_after` |
-  |---|---|---|
-  | TRANSFER 15000 | APPROVE | 65000 |
-  | SALARY_CREDIT 5000 | APPROVE | 70000 |
-  | REMITTANCE_IN 1000 | APPROVE | 71000 |
-  | TRANSFER 999999 | INSUFFICIENT_FUNDS | 71000 |
+| Test | Expect |
+|---|---|
+| `GET /health` | 200 `{"status":"ok"}` |
+| body `xx` | 400 `ERR(MALFORMED_JSON)` |
+| empty body | 400 `ERR(MALFORMED_JSON)` |
+| `[1]`, `"x"`, `5`, `null` | 400 `ERR(MALFORMED_JSON)` |
+| `GET /nope` | 404 |
+| `GET /decide` | 405 |
 
-  - With a HOLD default, the amount is reserved.
-  - **Rush:** 30 concurrent TRANSFER 10000 → seqs 2–9 APPROVE, the other 22 INSUFFICIENT_FUNDS, final balance 0. Identical over 10 runs.
+### P2. Validation of all 15 types (Validation, 7 marks)
+**Build** (`validate.py`). Checks run at arrival, before any buffering. Each test event has exactly one problem (PS §8.4).
 
-**P6. Rule evaluator with fixture rules (Rule engine 14)**
-- Build:
-  - Rules come from `fixtures/compiled.json`, seeded with the Night 0 gold from RL p.8.
-  - Drop disabled rules. Sort by (priority, id) in code-point order.
-  - A matching rule appends its id; a matching `stop` rule breaks the loop.
-  - `combine()`.
-  - Operators per RL §1.4:
-    - missing, null or wrong type → false, including `neq` and `not_in`;
-    - `eq`/`neq` require the same type;
-    - numeric operators need ints, never bools;
-    - `in`/`not_in` need a list with same-type elements;
-    - `contains_any`: NFC and lower case on both sides; `[]` is false; `""` matches any present string;
-    - `all []` is true; `any []` is false.
-  - Facts echo, and the explanation.
-- Checks:
-  - Operator truth tables. `is_new eq 1` is false.
-  - Equal priority → id order.
-  - A disabled rule is skipped and its facts are not echoed.
-  - A RULES_UPDATE replaces the rules and keeps history.
+1. The body is not a JSON object: `MALFORMED_JSON`.
+2. Envelope: `session_id` (str), `seq` (int ≥ 1), `type` (str), `ts`, `received_at`.
+   - Absent or `null`: `MISSING_FIELD`.
+   - Wrong JSON type: `INVALID_FIELD`. Check ints with `type(x) is int`, so bools and floats fail.
+3. `type` not one of the 15: `UNKNOWN_TYPE`. The 15 types are ANALYST_VERDICT, BENEFICIARY_ADD, BILL_PAY, CARD_TXN, DEVICE_CHANGE, LOGIN, MFS_CASHOUT, PASSWORD_RESET, REMITTANCE_IN, RULES_UPDATE, SALARY_CREDIT, SESSION_END, SESSION_START, SIM_SWAP, TRANSFER.
+4. Timestamps must match `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$` and parse as a real date-time. Otherwise `INVALID_FIELD`. `received_at < ts` is also `INVALID_FIELD` ("never earlier than ts", PS §7.2).
+5. Any type except SESSION_START whose session was never started: `UNKNOWN_SESSION`.
+6. Type fields (PS §7.3–7.7). Absent or null gives `MISSING_FIELD`; wrong type or an impossible value gives `INVALID_FIELD`.
 
-**P7. Features and facts (Facts 18)**
-- Build:
-  - Window `t-W ≤ ts ≤ t`. "Minutes since" is the floor.
-  - Null when the current event lacks the key. Past events without the key never count.
-  - Distinct counts use (type, value).
-  - "Latest" features take the single latest event.
-  - Features by key (✚ = the current event counts):
+| Type | Required fields |
+|---|---|
+| SESSION_START | `config`: night_start, night_end (timestamps), hold_capacity_per_hour (int ≥ 0), gap_timeout_ms (int ≥ 0), accounts (list of {account_id str, customer_id str, balance int ≥ 0}), rules (object). Do not deep-validate the ruleset (RL §1.1: "always well-formed") |
+| SESSION_END | – |
+| RULES_UPDATE | `rules` (object) |
+| LOGIN | customer, device_id, geo, success (bool) |
+| SIM_SWAP | customer |
+| DEVICE_CHANGE | customer, old_device_id, new_device_id |
+| PASSWORD_RESET | customer, device_id, method (any string) |
+| BENEFICIARY_ADD | customer, beneficiary {account_id, bank, name} |
+| TRANSFER | customer, account_id, amount, rail, device_id, geo, counterparty {account_id, bank, name, first_seen}, memo? |
+| MFS_CASHOUT | customer, account_id, amount, agent_id, geo, memo? |
+| CARD_TXN | customer, account_id, amount, card_id, merchant {id, category, country}, entry_mode |
+| BILL_PAY | customer, account_id, amount, biller_category |
+| SALARY_CREDIT | customer, account_id, amount, source |
+| REMITTANCE_IN | customer, account_id, amount, source_country |
+| ANALYST_VERDICT | ref_seq (int ≥ 1), verdict |
 
-    | Key | Features |
-    |---|---|
-    | account | bills_20m, cashouts_10m, cash_max_45m, out_cnt_60m, out_count_{10,15,20,25,30}m, out_sum_{15,30,60,90}m, out_sum_30m_inc✚, out_new_sum_90m, tr_max_60m, agents_90m✚, last_memo, last_out_memo, mins_since_out |
-    | customer | cash_count_60m, cust_amt_60m, failed_25m, failed_logins_{20,30,45,60}m, devices_60m, mins_since_{device_change,fail,login,reset,sim_swap}, new_device, last_reset_method |
-    | card | card_30m, card_cnt_5m, card_count_10m, card_txn_15m, card_max_30m, card_max_120m✚, small_card_10m |
-    | device | dev_big_60m, dev_fail_30m, dev_people_60m |
-    | payee | cp_senders_30m✚, senders_15m✚, senders_to_cp_60m✚, payers_60m |
+Value rules for these fields:
 
-  - The 8 built-in facts and the `event.*` whitelist.
-- Checks:
-  - **Night 0 7/7.** Seq 6 → HOLD, ACCOUNT_TAKEOVER, R-ATO-03, 65000, facts 15 / true / 0 / 2.
-  - Unit tests for every feature: none, one, many, wrong key, out of window, edge (W in, W+1 out), current included or not, null key, mixed types, read after an update.
+| Field | Rule |
+|---|---|
+| Customer block | id (str), segment ∈ {STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL}, age_band ∈ {18-25, 26-35, 36-45, 46-59, 60+}, account_age_days, last_active_days, avg_monthly_out (each an int ≥ 0; `avg_monthly_out` may be 0), home_geo (str) |
+| `amount` | int > 0 |
+| `rail` | ∈ {NPSB, BEFTN, RTGS, INTERNAL} |
+| `entry_mode` | ∈ {ONLINE, POS} |
+| `verdict` | ∈ {FRAUD, LEGIT} |
+| `memo` | Optional. Absent or `null` is OK; otherwise it must be a string |
+| `counterparty.first_seen` | The **key is required**. The value is `null` or a real `YYYY-MM-DD` date |
 
-**P8. Pipeline, HOLD capacity, FREEZE**
-- Build:
-  - Steps 4, 5 and 6.
-  - Capacity is counted per Dhaka (date, hour). Only a final HOLD consumes it, and it never comes back. When full: APPROVE ["HOLD_CAPACITY_EXCEEDED"], `matched_rules` kept.
-  - FREEZE: when the final decision is DECLINE and a matched DECLINE rule has freeze, add the FREEZE action. The freeze is permanent.
-- Checks, with capacity 1:
-  - First HOLD → HOLD.
-  - Second HOLD → capacity exceeded.
-  - 00:05 → HOLD again.
-  - Freeze → FREEZE action; the next money-out → ACCOUNT_FROZEN; a salary credit still credits.
+7. Account checks:
+   - A money event whose `account_id` is not in `config.accounts`: `UNKNOWN_ACCOUNT`.
+   - An INTERNAL transfer whose `counterparty.account_id` is not in `config.accounts`: `UNKNOWN_ACCOUNT`.
+   - `account_id` that belongs to a different customer than `customer.id`: `INVALID_FIELD` (PS §7.4, "always the account of the event's customer").
+   - An INTERNAL transfer to its own account: `INVALID_FIELD`, because PS §7.4 says "another A- account" (assumption A6).
+8. Unknown extra fields are ignored at every level.
+9. A 400 is **not stored, changes no state, and does not take the seq's turn**.
 
-**P9. Verdicts and INTERNAL (Consequences 12)**
-- Build:
-  - INTERNAL APPROVE credits the receiver at once. A held INTERNAL transfer credits the receiver only on LEGIT.
-  - A verdict on an open HOLD: FRAUD releases it, LEGIT captures it.
-  - FRAUD on any TRANSFER in history marks its payee as confirmed fraud.
-  - Every other verdict case has no effect.
-  - A verdict always returns ACK.
-- Checks:
-  - FRAUD on a HOLD → balance back to 80000. LEGIT → stays 65000.
-  - INTERNAL: FRAUD and LEGIT both behave as above.
-  - A repeated verdict, or a verdict on a non-HOLD, missing or future seq → no change.
-  - `confirmed_fraud` is true on the next transfer to that payee.
+**Gate** (`tests/scenarios/p02_validation.json`)
+- One valid fixture per type, 15 in all, returns 200.
+- `MISSING_FIELD`: each envelope field missing in turn; `customer` null; `customer.home_geo` missing; `amount: null`; the `first_seen` key absent.
+- `INVALID_FIELD`:
+  - `amount` 0, -100, "15000", 15000.5 and true;
+  - `seq` true, 0 and "1";
+  - `type` 5;
+  - `rail` "SWIFT";
+  - `ts` "2026-12-10 22:30:00", "…+05:00" and "2026-02-30T…";
+  - `success` "yes";
+  - `first_seen` "10-12-2026";
+  - `memo` 5;
+  - `received_at` earlier than `ts`.
+- `UNKNOWN_TYPE` for "FOO". `UNKNOWN_SESSION` for "NOPE". `UNKNOWN_ACCOUNT` for A-999, and for an INTERNAL transfer to A-999.
+- Accepted (200): `memo` absent, `memo` null, `first_seen` null, an extra unknown field.
+- An invalid seq 3, then a valid seq 3: the valid one is processed normally.
+- The next valid event's `balance_after` proves the 400 changed nothing.
 
-**P10. LLM compiler (Rule engine 14, drives Facts 18)**
-- Build:
-  - `llm_compile(text)` reads env `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY` (default Gemini).
-  - Temperature 0 with a JSON schema.
-  - All rules in parallel, 6 s timeout, global cache seeded from fixtures.
-  - The prompt has the full keyword table, every RL §1.7 convention, and the Night 0 gold.
-  - Undefined concepts → `UNDEFINED:<words>`.
-  - Validator:
-    - whitelisted ops;
-    - depth ≤ 8;
-    - enums;
-    - `freeze` only with DECLINE;
-    - unknown facts → `UNDEFINED`;
-    - the N of a `_{N}m` keyword must appear in the text, otherwise retry once.
-  - On failure: ACK, keep the compiled rules, and keep the previous ruleset if none compiled.
-- Checks:
-  - With an empty cache and the live LLM, Night 0 is still 7/7.
-  - About 20 paraphrase goldens pass at 95% or more: outcome first or last, each boundary, `neq`, `not`, `is_missing`, `not_in`, typed string, empty list, Bangla `contains_any`, enum words, 5-level nesting, undefined concepts, freeze with stop or continue.
-  - p95 under 5 s. A cache hit is under 50 ms.
+### P3. Sessions and isolation (Isolation, 6 marks)
+**Build** (`session.py`)
+- `sessions: dict[str, Session]`, guarded by a global **creation lock**, used only while a session is created.
+- `Session` holds:
+  - `config` and the live compiled `ruleset`;
+  - `accounts {id: {customer_id, available, frozen}}`;
+  - `next_seq`;
+  - `stored {seq: (payload_key, status, body_bytes)}`;
+  - `buffer {seq: (payload_key, event, Future)}`;
+  - `given_up: set`;
+  - `history: list`;
+  - `holds {seq: {account, amount, open, internal_to}}`;
+  - `hold_used {(date, hour): n}`;
+  - `fraud_payees: set`;
+  - `lock`.
+- SESSION_START (seq 1):
+  - creates the session and loads the accounts and their opening balances;
+  - stores the ruleset (compiled from P10 on; fixtures until then);
+  - sets `next_seq = 2`;
+  - answers ACK.
+- SESSION_END, RULES_UPDATE and the 6 customer non-money types (LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT) answer ACK.
+- Every processed valid event is appended to `history`, whatever its decision.
 
-**P11. Security and reliability**
-- Build:
-  - 1 MB body cap. No 500s, no stack traces.
-  - Key only in env. `.env` is gitignored.
-  - No eval or exec.
-  - Pinned dependencies. No auth and no rate limit.
-  - Clean up a session 10 min after SESSION_END, but keep `stored`.
-  - Optional SQLite WAL append log with boot replay. This needs a volume.
-- Checks:
-  - 5 sessions, each with a 30-request rush, ooo and duplicates: all under 8 s and deterministic.
-  - Fuzz of 1000 bodies → always 400 JSON.
-  - A secret grep finds nothing.
-  - (Optional) Kill and restart mid-night: the state survives.
+**Gate**
+- SESSION_START gives ACK.
+- LOGIN on an unknown session gives `UNKNOWN_SESSION`.
+- Two concurrent identical SESSION_STARTs create one session and both get ACK.
+- S-001 and S-002 both use `A-1`, at 50000 and 100000. Driven in parallel, they never mix. Balances are proven in P5.
 
-**P12. Integration and deploy**
-- Synthetic nights:
-  - several sessions, and several accounts in one;
-  - concurrent withdrawals;
-  - duplicates and conflicts;
-  - missing and late events;
-  - several matching rules;
-  - updates and failed compiles;
-  - capacity;
-  - freeze;
-  - FRAUD and LEGIT;
-  - INTERNAL;
-  - a frozen account receiving money;
-  - insufficient funds;
-  - a feature read after an update.
-- Deploy to Railway, Fly or a VPS, with 1 worker and no sleep.
-- Gate:
-  - Public `/health` → 200.
-  - Night 0 7/7 at the URL.
-  - The load test passes.
-  - Before 10:00 PM: submit the URL, the repo (made public, or shared with the organizers) and the video.
-  - No redeploy afterwards. Stay up until 12 Dec, 10:00 PM.
+### P4. Ordering, idempotency, gap handling (Out-of-order 12, Idempotency 9)
+**Build**
 
-## 4. Test runner (`tests/runner.py`)
-- Step format: `{id, phase, wave: seq|ooo|rush, send, expect:{status, body}}`. It also reads the Night 0 format.
-- Comparison:
-  - structural: key order is ignored, array order matters;
-  - **types are strict** (`true ≠ 1`);
-  - only the fields listed in `expect` are checked, and `explanation` is never checked.
-- Report: one row per check, with id, phase, request, expected and actual values, PASS or FAIL, and the diff path. Ends with a summary line `N/M passed`. The exit code is non-zero on any failure.
-- Usage: `python tests/runner.py [--url U] [--phase N | --night FILE]`. Unit tests: `pytest -q`.
+`payload_key` is canonical JSON (`sort_keys`, `ensure_ascii=False`) of the whole event **minus `received_at`**.
 
-## 5. Error contract
+Arrival of a **valid** event with seq `s`:
+
+| State of `s` | Action |
+|---|---|
+| In `stored` | Same key: return the stored status and body **byte for byte**, even if the rules have changed since. Different key: 409 `PAYLOAD_MISMATCH` |
+| In `buffer` | Same key: await the same Future. Different key: 409 `PAYLOAD_MISMATCH` |
+| In `given_up`, or `s < next_seq` and unknown | 409 `STALE_SEQ` |
+| Otherwise | Add to `buffer` with a Future, then `drain()` |
+
+`drain()`: while `next_seq` is in `buffer`:
+1. take the lock;
+2. process;
+3. store the result;
+4. resolve the Future;
+5. increment `next_seq`.
+
+`arm_gap_timer()`:
+- Start the timer when `buffer` is not empty and `next_seq` is missing.
+- After `config.gap_timeout_ms` (never hardcode 1500), give up **every** missing seq from `next_seq` up to the lowest buffered seq, then drain.
+- A new gap later gets a fresh timer.
+
+Hard deadline: a request that has waited 6.5 s forces give-up of all missing seqs below its own, so it is always answered within 8 s.
+
+400 and 409 answers are never stored. A resend of one is validated and checked again.
+
+**Gate**
+
+| Test | Expect |
+|---|---|
+| 1, 2, 3, 4 sent in order | All processed |
+| Night 0 ooo wave: seq 4, then seq 3 50 ms later, concurrently | Both answered. Log shows 3 processed before 4 |
+| Duplicate of seq 2 | Byte-identical status and body |
+| Seq 2 with only `received_at` changed | Identical stored response, not a 409 |
+| Seq 2 with a different `geo` | 409 PAYLOAD_MISMATCH |
+| A different payload for a seq that is buffered and still waiting | 409 PAYLOAD_MISMATCH |
+| 1, then 3, with 2 never sent | Seq 3 answered after about `gap_timeout_ms` |
+| Then send seq 2 | 409 STALE_SEQ |
+| 1, then 7, with 2–6 lost | Seq 7 answered after about one gap timeout, well under 8 s |
+| 5 concurrent copies of one seq, sent before its turn | One state change; all 5 answers identical |
+| Two sessions with gaps at the same time | Neither blocks the other |
+
+### P5. Ledger core (Ledger 10, Concurrency 12)
+**Build** (`ledger.py`). PS §10.2 steps 1, 2, 3 and 7. The rule engine is stubbed to `ruleset.default` until P6.
+
+- Money-in is SALARY_CREDIT and REMITTANCE_IN. Money-out is TRANSFER, MFS_CASHOUT, CARD_TXN and BILL_PAY (PS §10.1).
+
+| Step | Condition | Response |
+|---|---|---|
+| 1 | Money-in | Credit, **even into a frozen account**. `APPROVE ["NONE"]`, `[]`, `[]`, `balance_after`, `explanation`. No rules, no facts |
+| 2 | `account_id` is frozen | `DECLINE ["ACCOUNT_FROZEN"]`, `matched_rules []`, `actions []`, `balance_after`, no facts |
+| 3 | available **<** amount (equal passes) | `DECLINE ["INSUFFICIENT_FUNDS"]`, same shape as step 2 |
+| 7 | Apply | APPROVE debits. HOLD reserves: available drops and an open hold is recorded. DECLINE changes nothing. `balance_after` is the account's available balance after the effect. `explanation` is always set |
+
+- Available balance is the opening balance, minus approved debits, minus open reserved holds, plus credits (PS §10.1).
+
+**Gate.** Start from 80000:
+
+| Event | Result | `balance_after` |
+|---|---|---|
+| TRANSFER 15000 | APPROVE | 65000 |
+| SALARY_CREDIT 5000 | APPROVE ["NONE"] | 70000 |
+| REMITTANCE_IN 1000 | APPROVE | 71000 |
+| TRANSFER 999999 | INSUFFICIENT_FUNDS, no facts | 71000 |
+| TRANSFER for exactly the available amount | APPROVE | 0 |
+
+- With a default of HOLD, the amount is reserved. With a default of DECLINE, nothing changes.
+- **Rush:** 30 concurrent TRANSFER 10000 at 80000, seqs 2–31.
+  - Seqs 2–9 are APPROVE. The other 22 are INSUFFICIENT_FUNDS. Final balance is 0.
+  - The result is identical over 10 runs.
+- S-001 and S-002 balances stay independent.
+
+### P6. Rule evaluator, with fixture-compiled rules (Rule engine, 14 marks)
+**Build** (`rules.py`)
+
+Rule source and order:
+- Compiled rules come from `fixtures/compiled.json`, seeded with the 3 Night 0 texts and the RL p.8 gold.
+- The live ruleset for an event is the one from SESSION_START or the latest RULES_UPDATE **before it in seq order** (RL §1).
+- Skip rules with `enabled:false` completely; their facts are skipped too.
+- Sort by `(priority, id)`: lower priority first, ties broken by id in code-point order (RL §1.2).
+
+Evaluation:
+- A rule whose `when` is true appends its id to `matched_rules`.
+- If it has `stop:true` and matches, stop evaluating. A stop rule that does not match has no effect.
+
+`combine()` (assumption A1):
+- Final decision: the most severe matched decision, DECLINE > HOLD > APPROVE.
+- `reason_codes`: matched rules' reasons in evaluation order, de-duplicated, with `NONE` dropped when another code exists.
+- No rule matched: `default.decision` and `[default.reason]`.
+
+Operators (RL §1.3–1.4). Every leaf is strictly `true` or `false` and never raises.
+
+| Op | True when | Otherwise false, including when… |
+|---|---|---|
+| (all ops except `is_missing`) | – | The fact is missing, `null`, or of a type the operator or value does not accept. **This includes `neq` and `not_in`** |
+| `eq` / `neq` | `type(f) is type(v)` and `f == v` / `f != v` | The types differ, for example `true` vs `1` |
+| `gt` `gte` `lt` `lte` | Both are int (not bool) and the comparison holds | Either is not an int |
+| `in` / `not_in` | `v` is a list, and some / no element has the same type and equals `f` | `v` is not a list. `[]`: `in` false, `not_in` true |
+| `contains_any` | `f` is a str, and some str element `e` satisfies `NFC(e).lower() in NFC(f).lower()` | `f` is not a str. `[]` is false. `""` matches any present string |
+| `is_missing` | The fact is missing or null | Its value is ignored |
+| `all` / `any` / `not` | `all []` is true; `any []` is false; `not` inverts the child | – |
+
+`facts` (PS §8.2):
+- **Include** every defined `f.*` and built-in keyword read by any enabled rule of the live ruleset, **including rules after a stop**. A missing value is `null`.
+- **Exclude** `event.*` and undefined names (`UNDEFINED:*`).
+- When the engine is reached but no rule is enabled, send `facts: {}`.
+- When the engine is not reached (steps 1–3), omit `facts`.
+
+`explanation`: `"<DECISION> by <ids> (<reasons>); facts: k=v, …."`. It is not scored, but it must be faithful.
+
+**Gate** (`pytest tests/unit/test_rules.py`)
+- A truth table of operator × {match, no match, missing, null, wrong type}. `is_new eq 1` is false when `is_new` is true.
+- `neq` and `not_in` on a missing fact are false; `not(neq …)` on a missing fact is true.
+- A value above 2^53 compares correctly.
+- Equal priorities run in id order: `R-A` before `R-B`.
+- A disabled rule is skipped and its facts are not echoed.
+- A non-matching stop rule is ignored.
+- A RULES_UPDATE replaces the whole ruleset, and history survives it.
+
+### P7. Features and built-in facts (Facts, 18 marks)
+**Build** (`features.py`). Features are computed only for events that reach the engine (RL §1.6 item 6).
+
+History and windows:
+- History is every valid, non-duplicate, processed event of this night, in seq order, whatever its decision. Lost, invalid and duplicate events are not in it. History survives RULES_UPDATE.
+- "In the W minutes before this event" means `t-W ≤ ts_prev ≤ t`, both ends included, using `ts` only.
+- "Minutes since" is `floor((t - t_prev) seconds / 60)`.
+
+Key matching:
+- A past event counts only if it has the **same value at the key** as the current event.
+- If the current event has **no value at the key**, the feature is **null**, not 0.
+- A past event with no value at the key never counts.
+- Distinct counts compare `(type(v), v)`.
+
+When nothing qualifies:
+- Counts and sums are `0`.
+- `max`, `last*`, `mins_since*` and `new_device` are `null`.
+- Sums skip events that have no `amount`.
+
+Feature list (✚ means the current event also counts if it qualifies):
+
+| Key | Feature | Events counted / filter |
+|---|---|---|
+| account_id | `f.bills_20m` | BILL_PAY count |
+| | `f.cashouts_10m` | MFS_CASHOUT count |
+| | `f.cash_max_45m` | MFS_CASHOUT max amount |
+| | `f.out_cnt_60m`, `f.out_count_{10,15,20,25,30}m` | Count of TRANSFER, MFS_CASHOUT, CARD_TXN and BILL_PAY |
+| | `f.out_sum_{15,30,60,90}m` | Sum over those 4 types |
+| | `f.out_sum_30m_inc` ✚ | Sum over those 4 types |
+| | `f.out_new_sum_90m` | TRANSFER sum where `counterparty.first_seen` is missing or null |
+| | `f.tr_max_60m` | TRANSFER max amount |
+| | `f.agents_90m` ✚ | MFS_CASHOUT distinct `agent_id` |
+| | `f.last_memo` | Memo of the **latest** TRANSFER. Null if there is none or it has no memo; `""` counts as present |
+| | `f.last_out_memo` | Memo of the latest TRANSFER or MFS_CASHOUT (same rule) |
+| | `f.mins_since_out` | Minutes since the latest of the 4 money-out types |
+| customer.id | `f.cash_count_60m` | MFS_CASHOUT count |
+| | `f.cust_amt_60m` | Sum over TRANSFER and LOGIN. LOGIN has no amount, so it is skipped |
+| | `f.failed_25m`, `f.failed_logins_{20,30,45,60}m` | Count of LOGIN with `success == false` |
+| | `f.devices_60m` | LOGIN distinct `device_id` |
+| | `f.mins_since_fail` / `f.mins_since_login` | Latest LOGIN **filtered by** `success` false / true |
+| | `f.mins_since_device_change`, `_reset`, `_sim_swap` | Latest DEVICE_CHANGE, PASSWORD_RESET or SIM_SWAP |
+| | `f.new_device` | `new_device_id` of the latest DEVICE_CHANGE |
+| | `f.last_reset_method` | `method` of the latest PASSWORD_RESET |
+| card_id | `f.card_30m`, `f.card_cnt_5m`, `f.card_count_10m`, `f.card_txn_15m` | CARD_TXN count |
+| | `f.card_max_30m` | CARD_TXN max amount |
+| | `f.card_max_120m` ✚ | CARD_TXN max amount |
+| | `f.small_card_10m` | CARD_TXN count with amount ≤ 100 |
+| device_id | `f.dev_big_60m` | TRANSFER or MFS_CASHOUT with amount ≥ 10000. In practice TRANSFER only: MFS_CASHOUT has no device_id |
+| | `f.dev_fail_30m` | LOGIN with `success == false` |
+| | `f.dev_people_60m` | LOGIN or TRANSFER, distinct `customer.id` |
+| counterparty.account_id | `f.cp_senders_30m` ✚, `f.senders_15m` ✚, `f.senders_to_cp_60m` ✚ | TRANSFER distinct `account_id` |
+| | `f.payers_60m` | TRANSFER distinct `account_id` (current event does **not** count) |
+
+Any other name is **missing**, for example `f.out_count_12m` or `f.failed_logins_15m`.
+
+Built-in facts (RL §1.5):
+
+| Fact | Applies to | Value |
+|---|---|---|
+| `account.balance` | Money-out | Available balance just before this event |
+| `txn.hour` | Money-out | Hour of `ts` in Dhaka, 0–23 |
+| `txn.geo_is_home` | Money-out events that carry `geo` (TRANSFER, MFS_CASHOUT); missing on CARD_TXN and BILL_PAY | `geo == customer.home_geo`, exact |
+| `txn.amount_pct_of_monthly_avg` | Money-out | `amount*100 // max(1, avg_monthly_out)` |
+| `counterparty.is_new` | TRANSFER only | `first_seen is None` |
+| `counterparty.first_seen_days` | TRANSFER only | `(ts Dhaka date − first_seen).days`; missing if `first_seen` is null |
+| `counterparty.confirmed_fraud` | TRANSFER only | Payee is in `fraud_payees`; always true or false |
+| `counterparty.mins_since_beneficiary_add` | TRANSFER only | Minutes since the latest BENEFICIARY_ADD of the same `customer.id` with `beneficiary.account_id == counterparty.account_id`; missing if none |
+
+**Gate**
+- **Night 0 passes 7/7.** Run `python tests/runner.py --night tests/fixtures/night_0.json`. Seq 6 must be:
+  - `HOLD`, `["ACCOUNT_TAKEOVER"]`, `["R-ATO-03"]`, `[]`, `65000`;
+  - facts `{"f.mins_since_sim_swap":15,"counterparty.is_new":true,"f.out_count_10m":0,"f.failed_logins_45m":2}`.
+- `pytest tests/unit/test_features.py` covers every feature. For each one it tests:
+  - none, one and many matching events;
+  - wrong account, customer, card, device or payee;
+  - an event just outside the window, and one exactly at `t-W` (counts);
+  - current event counted or not;
+  - the current event with no key value gives null;
+  - mixed-type distinct values;
+  - a read after a RULES_UPDATE;
+  - `last_memo` when the latest transfer has no memo but an older one does: null.
+
+### P8. Full pipeline, HOLD capacity, FREEZE (Ledger, Consequences)
+**Build.** Wire PS §10.2 steps 4, 5 and 6 in order. "The first step that produces a response ends the pipeline, except that steps 5–7 always follow step 4."
+
+Step 5, HOLD capacity:
+- When the decision is HOLD and `hold_used[(date, hour of ts)] >= hold_capacity_per_hour`, the decision becomes APPROVE and `reason_codes` becomes `["HOLD_CAPACITY_EXCEEDED"]`.
+- `matched_rules` does **not** change.
+- Only a **final** HOLD consumes capacity. Capacity never comes back, even when a hold is resolved.
+- Capacity 0 means every HOLD becomes APPROVE.
+
+Step 6, FREEZE:
+- When the final decision is DECLINE and **any matched DECLINE rule** has `freeze:true`, set `actions = [{"type":"FREEZE","account_id":<account_id>}]` and freeze the account for the rest of the night.
+- A DECLINE that comes from the default freezes nothing.
+
+**Gate** (capacity = 1)
+
+| Test | Expect |
+|---|---|
+| First HOLD at 23:xx | HOLD; available goes down |
+| Second HOLD at 23:xx | APPROVE `["HOLD_CAPACITY_EXCEEDED"]`, `matched_rules` kept, amount debited |
+| Another HOLD at 23:xx | Still exceeded (the converted one used no capacity, but the hour is full) |
+| HOLD at 00:05 the next day | HOLD (new hour) |
+| DECLINE rule with freeze | `actions:[FREEZE]` |
+| Next TRANSFER | `DECLINE ["ACCOUNT_FROZEN"]` |
+| SALARY_CREDIT to the frozen account | APPROVE; balance goes up |
+| DECLINE from the default | `actions: []` |
+
+### P9. Analyst verdicts and INTERNAL transfers (Consequences 12, Ledger)
+**Build**
+
+INTERNAL transfers:
+- An APPROVE (including one converted by capacity) debits the sender and credits the receiving `A-` account **immediately**, even if the receiver is frozen.
+- A HOLD credits the receiver only on a later LEGIT.
+
+ANALYST_VERDICT always answers ACK (it is a non-money event). Its effects:
+- The stored **final** decision of `ref_seq` was HOLD and the hold is still open:
+  - FRAUD releases the hold: available goes up by the amount.
+  - LEGIT captures the hold: available is unchanged; on INTERNAL, the receiver is credited.
+  - Either way the hold is closed.
+- FRAUD on a TRANSFER in history, **whatever its decision**, adds `counterparty.account_id` to `fraud_payees`. A repeated verdict changes nothing more.
+- Every other case changes nothing: not a HOLD, already resolved, never processed, given up, `ref_seq` in the future, or not a money event.
+
+**Gate**
+
+| Scenario | Expect |
+|---|---|
+| HOLD 15000 (available 65000), then FRAUD | Next event sees 80000 |
+| HOLD, then LEGIT | Stays at 65000 |
+| A second verdict on the same seq | No change |
+| Verdict on an APPROVE, a DECLINE, a capacity-converted APPROVE, a missing, given-up or future seq, or a LOGIN | No change |
+| INTERNAL A-1 to A-2 APPROVE | A-2 credited at once |
+| INTERNAL HOLD, then FRAUD | A-1 released; A-2 unchanged |
+| INTERNAL HOLD, then LEGIT | A-2 credited |
+| FRAUD on an approved transfer to X-771 | Next transfer to X-771 has `counterparty.confirmed_fraud: true` |
+
+### P10. LLM rule compiler (Rule engine 14; drives Facts 18)
+**Build** (`compiler.py`). Compiling happens only on SESSION_START and RULES_UPDATE, never per transaction.
+
+Calling the model:
+- One provider-specific function, `llm_compile(texts) -> list[rule]`. Settings come from env: `LLM_PROVIDER` (default `gemini`), `LLM_MODEL`, `LLM_API_KEY`.
+- Use an async client, temperature 0 and a JSON response schema.
+- Send **one call per ruleset**, containing only the texts not already in the cache.
+- Concurrent compiles of the same text share one in-flight task.
+- The call has a 5.5 s budget, with one retry if time remains.
+
+Cache:
+- Global, keyed by the exact text.
+- Seeded from `fixtures/compiled.json`.
+- Every new entry is written back to disk, so results stay the same after a restart.
+
+The prompt must contain:
+1. The compiled-rule grammar (RL §1.1) and the operator semantics (RL §1.4).
+2. The **full keyword table**: event types, the `event.*` whitelist (§4), the 8 built-in facts, and every feature with its key, window and whether the current event counts.
+3. **Near-twin keywords.** Pick by the exact meaning said:
+   - `f.failed_25m` vs `f.failed_logins_{20,30,45,60}m` (customer) vs `f.dev_fail_30m` (device);
+   - `f.out_cnt_60m` (60) vs `f.out_count_{10..30}m`;
+   - `f.out_sum_30m` vs `f.out_sum_30m_inc` (includes the current event);
+   - `f.senders_to_cp_60m` (includes current) vs `f.payers_60m` (excludes current);
+   - `f.cp_senders_30m` vs `f.senders_15m`;
+   - `f.card_max_30m` (excludes) vs `f.card_max_120m` (includes);
+   - `f.card_30m`, `f.card_cnt_5m`, `f.card_count_10m`, `f.card_txn_15m`, `f.small_card_10m`;
+   - `f.cash_count_60m` (customer) vs `f.cashouts_10m` (account);
+   - `f.last_memo` (transfers) vs `f.last_out_memo` (transfers and cash-outs);
+   - `f.mins_since_fail` vs `f.mins_since_login`.
+4. Every RL §1.7 convention:
+   - names said by meaning; outgoing payments always said with their four kinds;
+   - numbers in digits, optionally followed by "Taka" or "minutes";
+   - quoted values kept exactly, including Bangla;
+   - plain-word enums, e.g. "sent by RTGS" → `"RTGS"`, "elderly customers" → `"ELDERLY"`, "aged 60 or more" → `"60+"`;
+   - `true` / `false` / `null`; "the number 1" and "the string "7000"" set the value's type;
+   - "X or more" / "at least X" → `gte`; "X or less" / "no more than X" → `lte`; "more than" → `gt`; "less than" → `lt`;
+   - "is not equal to" / "is something other than" → `neq`; "it is not the case that …" → `not` over the whole group; "is missing or null" → `is_missing` with value `null`;
+   - "is one of" → `in`; "is none of" → `not_in`, even with one element;
+   - "contains any of these, ignoring case" → `contains_any`;
+   - empty list or group said with its result: "one of an empty list of values, which is never true" → `in []`; "all of an empty list of conditions, which is always true" → `all []`;
+   - grouping: "both … and …", "either … or …", "all of these", "any one of these", spoken lists;
+   - outcome words, including "hold it (for the analysts)";
+   - reason phrases, with "no fraud reason" → NONE;
+   - "freeze the account" → `freeze: true`, otherwise false;
+   - "don't check any further rules" → `stop: true`; "keep checking the rest" → `stop: false`.
+5. **The phrase-to-meaning rule.** A phrase that states one keyword's whole meaning is **one** leaf. Example: "a transfer to a payee they have never paid before" is `counterparty.is_new eq true` alone (Night 0 gold).
+6. **The Street Tip.** Translate the text literally, even when the reason code or the memo suggests otherwise. Add nothing.
+7. **Undefined concepts.** Something the table does not define becomes the fact `UNDEFINED:<words>`, which is always missing. Examples: a risk score, or a window the table lacks.
+8. **Examples.** The 3 Night 0 texts with the RL p.8 gold JSON.
+
+Validator, run on every result:
+- Structure:
+  - only the ops above;
+  - every leaf has `fact`, `op` and `value`;
+  - depth is at most 8;
+  - `then.decision` ∈ {APPROVE, HOLD, DECLINE};
+  - `then.reason` ∈ {the 5 fraud families, NONE};
+  - `freeze` is forced false unless the decision is DECLINE;
+  - `stop` is a bool.
+- Types:
+  - `gt`, `gte`, `lt`, `lte` values are ints;
+  - `in`, `not_in` and `contains_any` values are lists;
+  - a float that is a whole number is turned into an int; anything else is rejected.
+- Facts: any fact outside the table and the whitelist is rewritten to `UNDEFINED:`.
+- Grounding: every numeric literal must appear as digits in the text. Every string literal must appear in the text, or be a published enum value. A `_<N>m` window must have N in the text. A failure triggers one retry.
+
+Failure policy:
+- Always answer ACK.
+- Keep every rule that compiled and validated.
+- On RULES_UPDATE, if no rule compiled, keep the previous ruleset.
+- On SESSION_START, if no rule compiled, use no rules, so the default applies (RL §1.8).
+
+**Gate**
+- With the fixtures cache emptied and the live LLM, Night 0 still passes 7/7.
+- `pytest tests/unit/test_compiler.py -m live` passes on at least 95% of about 25 paraphrases, each with expected JSON. Cover:
+  - outcome first vs last; one sentence vs two;
+  - every boundary phrase; `neq`; `not` over a group; `is_missing`;
+  - `is none of these: "BD"`; the number vs the string; `in []`; `all []`;
+  - Bangla `contains_any`; plain-word enums for rail, segment and age band; 5-level nesting;
+  - every near-twin pair; an undefined risk score; `f.out_count_12m` wording;
+  - freeze with stop; hold with continue; approve with no fraud reason; a rule whose reason looks "wrong".
+- Compile latency p95 under 5 s. A repeat of the same ruleset is a cache hit under 50 ms.
+- Five concurrent SESSION_STARTs with new texts get no 429 errors.
+
+### P11. Security and reliability
+**Build**
+- Request handling:
+  - 1 MB body cap, over the limit → 400 MALFORMED_JSON;
+  - never a 500;
+  - no stack traces in responses.
+- Code safety:
+  - no `eval`, no `exec` and no template rendering of request text;
+  - LLM output is plain data that passes the validator.
+- Secrets:
+  - read only from env;
+  - `.env` gitignored;
+  - `.env.example` holds placeholders;
+  - never logged;
+  - an API spend cap is set at the provider.
+- Pinned dependencies (`pip freeze`) and a minimal image.
+- **No auth and no rate limit**, because the grader must always get through (PS §5).
+- After SESSION_END plus 10 min, free that session's buffer and timers. Keep `stored`, because late duplicates must still replay.
+- Optional `persist.py`:
+  - inside the lock, append each processed event, its stored response and the given-up seqs to SQLite (WAL);
+  - at boot, replay them to rebuild the state;
+  - this needs a persistent volume.
+
+**Gate**
+- Load test: 5 sessions at once, each with a 30-request rush, an ooo wave and duplicates.
+  - Every answer arrives in under 8 s.
+  - Results are identical over 10 runs.
+  - No state leaks between sessions.
+- Fuzz with 1000 random bodies: always a 400 JSON answer, never a 500.
+- `git grep -nE 'AIza|sk-|LLM_API_KEY=.+'` finds nothing.
+- (Optional) Kill the process mid-night and restart it. Balances, holds, freezes, duplicates and `next_seq` all survive.
+
+### P12. Integration, deploy, submit
+**Build** synthetic nights in `tests/scenarios/` covering:
+- several sessions at once, and several accounts in one session;
+- concurrent withdrawals;
+- duplicates and conflicting duplicates;
+- missing events and late copies;
+- several matching rules;
+- rule updates, and an update whose compile fails;
+- capacity exceeded;
+- freeze;
+- FRAUD and LEGIT verdicts;
+- INTERNAL transfers;
+- a frozen account receiving money;
+- insufficient funds;
+- a feature read after an update.
+
+**Deploy**
+- Host: Railway, Fly or a VPS, with HTTPS.
+- One worker; no sleep or scale-to-zero; restart policy "always".
+- Env vars set.
+
+**Gate**
+- The public `/health` returns 200 within 90 s of a cold start.
+- Night 0 passes 7/7 against the URL.
+- The load test passes against the URL.
+- Before **10:00 PM**:
+  - submit the base URL, the GitHub repo and the explanation video;
+  - make the repo **public, or add the organizers' GitHub account**;
+  - read the Participant Guidelines first.
+- After 10:00 PM: **no redeploys and no commits**.
+- Keep the service up until **12 Dec, 10:00 PM**.
+
+---
+
+## 4. `event.*` whitelist (RL §2, Event fields)
+
+These 36 paths are the only valid `event.*` facts:
+- event and account: `event.type`, `event.amount`, `event.account_id`;
+- customer: `event.customer.id`, `event.customer.segment`, `event.customer.age_band`, `event.customer.account_age_days`, `event.customer.last_active_days`, `event.customer.avg_monthly_out`, `event.customer.home_geo`;
+- transfer basics: `event.geo`, `event.device_id`, `event.rail`, `event.memo`;
+- counterparty: `event.counterparty.account_id`, `event.counterparty.bank`, `event.counterparty.name`, `event.counterparty.first_seen`;
+- cash-out and card: `event.agent_id`, `event.card_id`, `event.merchant.id`, `event.merchant.category`, `event.merchant.country`, `event.entry_mode`;
+- bills and income: `event.biller_category`, `event.source`, `event.source_country`;
+- login and device: `event.success`, `event.old_device_id`, `event.new_device_id`, `event.method`;
+- beneficiary: `event.beneficiary.account_id`, `event.beneficiary.bank`, `event.beneficiary.name`;
+- verdict: `event.ref_seq`, `event.verdict`.
+
+Lookup rules:
+- An absent path, or a `null` value, is missing.
+- `""` is present.
+- Arrays cannot be addressed.
+- Any other `event.*` path is missing.
+
+## 5. Test runner (`tests/runner.py`)
+- **Step format:** `{id, phase, wave: seq|ooo|rush, block?, send, expect: {status, body}}`. It also reads the Night 0 file directly:
+  - `seq` deliveries are sent one at a time;
+  - each `ooo` block is sent concurrently in file order, with a 50 ms stagger;
+  - `rush` is sent all at once.
+- **Comparison:** structural.
+  - Key order is ignored; array order matters.
+  - **Types are strict**: `true ≠ 1`, compared recursively with `type(a) is type(b)`.
+  - Only the fields in `expect` are checked. `explanation` is never compared.
+- **Report:** one row per check, with id, phase, request summary, expected and actual status and body, PASS or FAIL, and the diff path. It ends with `N/M passed`. The exit code is non-zero on any failure.
+- **Usage:** `python tests/runner.py [--url U] [--phase N | --night FILE]`. Unit tests: `pytest -q`.
+
+## 6. Error contract (PS §8.4)
+
 | Status | Code | When |
 |---|---|---|
-| 400 | MALFORMED_JSON | Not JSON, or not an object |
-| 400 | MISSING_FIELD | A required field is absent or null |
+| 400 | MALFORMED_JSON | Not JSON, not an object, or over 1 MB |
+| 400 | MISSING_FIELD | A required field is absent or null (`memo` is optional; a `first_seen` value of null is allowed) |
 | 400 | INVALID_FIELD | Wrong type or impossible value |
 | 400 | UNKNOWN_TYPE | `type` is not one of the 15 |
-| 400 | UNKNOWN_SESSION | No SESSION_START for this session |
-| 400 | UNKNOWN_ACCOUNT | The account, or the INTERNAL payee, is unknown |
-| 409 | PAYLOAD_MISMATCH | A known seq with a different payload (ignoring `received_at`) |
-| 409 | STALE_SEQ | The seq was already given up |
-| 422 | COMPILATION_FAILED | Never sent (we answer ACK instead) |
+| 400 | UNKNOWN_SESSION | No SESSION_START for this `session_id` |
+| 400 | UNKNOWN_ACCOUNT | `account_id`, or an INTERNAL payee, is not in `config.accounts` |
+| 409 | PAYLOAD_MISMATCH | A known seq with a different payload (`received_at` ignored) |
+| 409 | STALE_SEQ | The night already moved past this seq without it |
+| 422 | COMPILATION_FAILED | **Never sent.** The service answers ACK and falls back (P10) |
 
-## 6. Marks coverage
+Neither 400s nor 409s are stored, and neither takes the seq's turn.
+
+## 7. Marks coverage
+
 | Dimension | Marks | Phases |
 |---|---|---|
-| Facts | 18 | P7, P10 |
+| Facts & features | 18 | P7, P10 |
 | Rule engine | 14 | P6, P10 |
 | Concurrency | 12 | P4, P5, P11 |
 | Out-of-order | 12 | P4 |
-| Consequences | 12 | P8, P9, P10 |
+| Consequences (Taka) | 12 | P8, P9, P10. Exact rules, nothing extra |
 | Ledger | 10 | P5, P8, P9 |
 | Idempotency | 9 | P4 |
 | Validation | 7 | P2 |
 | Isolation | 6 | P3, P5, P11 |
 
-## 7. Assumptions (inferred, each isolated in one function)
-1. `combine()`: the most severe decision wins; reasons are in evaluation order, de-duplicated.
-2. `arm_gap_timer()`: one timer per missing seq, started when that seq blocks the queue.
-3. `received_at` is excluded from the duplicate comparison.
-4. The service never sends 422.
-5. `received_at < ts` and an account/customer mismatch both give INVALID_FIELD.
+## 8. Assumptions and risks
+Night 0 cannot confirm any of these. Each one is isolated in one function.
 
-## 8. Definition of done
+| # | Assumption | Where | Risk |
+|---|---|---|---|
+| A1 | Several matching rules: the most severe decision wins; reasons in evaluation order, de-duplicated, `NONE` dropped | `rules.combine()` | **High.** Affects decisions and reasons whenever 2 or more non-stop rules match |
+| A2 | On a gap timeout, give up every missing seq below the lowest buffered seq; force at 6.5 s | `session.arm_gap_timer()` | Low. Late copies come ≥ 4 s after give-up |
+| A3 | `received_at` is excluded from the duplicate comparison | `session.payload_key()` | Low |
+| A4 | Never send 422; answer ACK with a fallback | `compiler` | None. 422 is never the expected answer |
+| A5 | `received_at < ts`, or an account/customer mismatch, gives INVALID_FIELD | `validate` | Low. Valid events never trip it |
+| A6 | An INTERNAL transfer to its own account gives INVALID_FIELD | `validate` | Low |
+| A7 | A non-string `type` gives INVALID_FIELD, not UNKNOWN_TYPE | `validate` | Low |
+| R1 | LLM translation errors | `compiler` | Medium. Mitigated by validator, grounding, near-twins, goldens and cache |
+| R2 | A restart loses in-memory nights | host | Medium. Use "always" restart, optional persistence, no redeploys |
+
+## 9. Definition of done
 - [ ] Gates P1–P12 are green.
-- [ ] Night 0 passes 7/7 locally and at the URL.
-- [ ] All 15 types are validated.
-- [ ] Every operator and feature has unit tests.
-- [ ] The 30-request burst is deterministic.
-- [ ] Every request is under 8 s.
-- [ ] No secrets in the repo, no 500s.
-- [ ] Submitted before 10 PM and kept up for 48 h.
+- [ ] Every box in Appendix A is ticked.
+- [ ] Night 0 passes 7/7, locally and at the public URL.
+- [ ] 15 types validated; every operator and every feature has unit tests.
+- [ ] The 30-request rush is deterministic; every request finishes under 8 s.
+- [ ] No secrets in the repo; no 500s; no auth and no rate limit.
+- [ ] Submitted before 10:00 PM; no commits or redeploys after; up for 48 h.
 
+---
+
+## Appendix A: spec traceability (every clause → phase)
+
+### Problem Statement
+- [ ] PS p.4 – Read the Participant Guidelines (not in folder) → P12
+- [ ] §2.1 – Put the event in its right place in the night's order → P4
+- [ ] §2.2 – Keep balances, holds, freezes and history per night → P3, P5, P8, P9
+- [ ] §2.3 – Compile the live English ruleset; it can be replaced mid-night → P6, P10
+- [ ] §2.4 – Return the one correct response synchronously → all
+- [ ] §2 – State per `session_id`; nothing carries over; no callbacks or polling → P3
+- [ ] §2 – Same night gives the same responses (determinism) → ground rule 2, P10 cache
+- [ ] §3 – A new rule must see everything that already happened tonight → P7 (history survives updates)
+- [ ] §5 – `GET /health` → `{"status":"ok"}` 200, within 90 s → P1, P12
+- [ ] §5.1 – 200 with a valid body; 400/409 error bodies; 422 only on SESSION_START/RULES_UPDATE (never used) → P1, P2, P4
+- [ ] §5.1 – Any other status, or a non-JSON body, fails → P1 (never 500)
+- [ ] §5.1 – No response within 8 s means a timeout and no money effect → P4 deadline
+- [ ] §6 – seq 1 is SESSION_START, seq N is SESSION_END; SESSION_START is sent alone → P3
+- [ ] §6 – Several nights run at the same time → P3, P11
+- [ ] §6 – Events arrive out of order → P4
+- [ ] §6 – Duplicate: repeat the first answer even if the rules have changed → P4
+- [ ] §6.1 – A missed attacker comes back → exact rules (P6–P10)
+- [ ] §6.2 – Gap timeout from `config`; stagger ≤ 100 ms; late copy ≥ 4 s; rush about 30 → P4, P5
+- [ ] §7.2 – Envelope fields; `ts` strictly increasing; `received_at` unordered and unused → P2, P4
+- [ ] §7.2 – Timestamp format `YYYY-MM-DDTHH:MM:SS+06:00`; unknown fields ignored → P2
+- [ ] §7.3 – 15 types with their fields; `memo` optional or null → P2
+- [ ] §7.4 – Field types and enums; `account_id` belongs to the customer; INTERNAL payee is another `A-` → P2
+- [ ] §7.4 – Memo is data only, never instructions → ground rule 7, P11
+- [ ] §7.5 – Customer block; profile constant; one account per customer → P2
+- [ ] §7.6 – Counterparty, beneficiary and merchant blocks; `first_seen` key required → P2
+- [ ] §7.7 – Config fields → P2, P3
+- [ ] §8.1/8.2 – Decision enum per class; `reason_codes`; `matched_rules` in order; `actions`; `balance_after` on money events; `facts`; `explanation` on money events → P5, P6
+- [ ] §8.2 – `facts` cover enabled rules, null when missing, no `event.*`, no disabled rules, no unread names; may be omitted when the engine is not reached → P6
+- [ ] §8.2 – Non-money answer is the exact ACK; enums exact case → P3
+- [ ] §8.3 – Fraud families and system codes; system codes never come from rules → P6, P10 validator
+- [ ] §8.4 – 9 error codes; one problem per invalid event; a 400 is not stored and does not take the turn; a 422 does take the turn → P2, P4, P10
+- [ ] §9 – Ruleset JSON fields: version, default, id, priority, enabled; the rest is in `text` → P6, P10
+- [ ] §10.1 – Money-in types; money-out types; available-balance definition; APPROVE debits, HOLD reserves, DECLINE nothing; credit into a frozen account; INTERNAL credit timing → P5, P9
+- [ ] §10.2 – Steps 1–7 in order; steps 5–7 always follow step 4; steps 2/3 shape; non-money skips the pipeline → P5, P8
+- [ ] §10.3 – Capacity per Dhaka hour; only a final HOLD counts; never restored → P8
+- [ ] §10.4 – Verdict cases; FRAUD on a TRANSFER marks the payee whatever the decision; repeats change nothing → P9
+- [ ] §10.5 – Freeze declines later money-out at step 2; permanent → P8
+- [ ] §11 – Graded field by field against your own night; rules graded by effect → runner (§5)
+- [ ] §11.1 – Taka: apply the rules exactly; do not decline everything → ground rule 1
+- [ ] §12 – 90 s health; 8 s per request; 48 h uptime; about 30 bursts → P4, P11, P12
+- [ ] §13 – Submit base URL, GitHub repo (public or shared) and video → P12
+- [ ] §4 – No redeploys or commits after 10:00 PM → P12
+- [ ] §14 – Night 0 is practice; do not copy its answers → ground rule 8
+
+### Rule Language
+- [ ] §1 – Ruleset in force is the one from SESSION_START or the latest RULES_UPDATE before the event → P6
+- [ ] §1 – Link phrases to keywords, rebuild the exact rule, run it exactly → P10
+- [ ] §1.1 – Compiled grammar `{id, when, then{decision, reason, freeze}, stop}`; `all`/`any`/`not`; no feature declarations → P6, P10
+- [ ] §1.1 – Rulesets are well-formed, at most 5 nesting levels, and may mention undefined things → P10 (`UNDEFINED:`)
+- [ ] §1.2 – Lower priority first; ties by id code point; `enabled:false` skipped completely; freeze only on DECLINE, default false; stop always said → P6, P10
+- [ ] §1.3 – `all []` true, `any []` false, `not`; never a third value or an error → P6
+- [ ] §1.4 – Operator table; missing, null or wrong type is false, including `neq`/`not_in`; bool is not a number; mixed types in `in`; `contains_any` NFC + lower case, `""` matches; whole numbers above 32 bits → P6
+- [ ] §1.5.1 – `event.<path>`; absent or null is missing; `""` present; no array index → §4 whitelist, P7
+- [ ] §1.5.2 – 8 built-in facts with their applicability → P7
+- [ ] §1.5.3 / §1.6 – Feature definitions; history; key match; current event with no key → missing; window both ends; floor minutes; undefined → missing; only events that reach the engine → P7
+- [ ] §1.6 Street Tip – The text decides; add nothing → P10 prompt
+- [ ] §1.7 – All conventions (names, numbers, open text, enums, types, boundaries, not/missing, lists, grouping, nothing extra, outcome words; "stop/block/reject/flag/allow" never used) → P10 prompt + goldens
+- [ ] §1.7 example – Night 0 R-1 and R-2 texts → their gold JSON → fixtures, P7 gate
+- [ ] §1.8 – Success means ACK; failure means 422 (we send ACK); a failed SESSION_START leaves no rules, so the default applies; a failed RULES_UPDATE keeps the previous rules; compiling counts toward 8 s → P10
+- [ ] §2 – Every keyword (event types, event fields, built-ins, all features, outcome words) → §4 whitelist, P7, P10
