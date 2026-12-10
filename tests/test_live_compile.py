@@ -45,4 +45,4 @@ def test_goldens_live():
             bad.append((text[:70], got if isinstance(got, BaseException) else json.dumps(got, ensure_ascii=False)))
     for b in bad:
         print("MISS", *b)
-    assert len(bad) <= 1, f"{len(bad)}/{len(GOLDENS)} goldens missed"
+    assert not bad, f"{len(bad)}/{len(GOLDENS)} goldens missed"

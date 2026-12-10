@@ -11,6 +11,7 @@ log = logging.getLogger("nightwatch.session")
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 FORCE_AFTER_S = 6.5   # a waiting request forces give-up of missing seqs so it answers in < 8 s
 ANSWER_LIMIT_S = 7.6
+CLEANUP_AFTER_S = 600  # NW-47: free per-night working state 10 min after SESSION_END
 
 sessions = {}
 
@@ -40,7 +41,7 @@ class Session:
         self.next_seq = 1
         self.stored = {}      # seq -> (payload_key, status, body bytes)
         self.buffer = {}      # seq -> (payload_key, event, future)
-        self.given_up = set()
+        self.given_up = []    # [lo, hi) seq ranges given up; ranges, so a huge seq costs O(1)
         self.history = []     # (event, ts) in seq order
         self.by_seq = {}      # seq -> processed event
         self.holds = {}       # seq -> Hold (final HOLDs only)
@@ -59,7 +60,7 @@ class Session:
             if pending[0] != key:
                 return err(409, "PAYLOAD_MISMATCH")
             return await self._await(pending[2], seq)
-        if seq in self.given_up or seq < self.next_seq:
+        if seq < self.next_seq or any(lo <= seq < hi for lo, hi in self.given_up):
             return err(409, "STALE_SEQ")
         fut = asyncio.get_running_loop().create_future()
         self.buffer[seq] = (key, ev, fut)
@@ -80,8 +81,10 @@ class Session:
 
     async def _drain(self):
         while True:
-            while self.next_seq in self.given_up:
-                self.next_seq += 1
+            for lo, hi in sorted(self.given_up):  # sorted, so chained ranges are all skipped
+                if lo <= self.next_seq < hi:
+                    self.next_seq = hi
+            self.given_up = [r for r in self.given_up if r[1] > self.next_seq]
             item = self.buffer.get(self.next_seq)
             if item is None:
                 break
@@ -122,9 +125,11 @@ class Session:
             self._arm_gap()
 
     def _give_up_below(self, seq):
-        for s in range(self.next_seq, seq):
-            if s not in self.buffer and s not in self.stored:
-                self.given_up.add(s)
+        lo = self.next_seq  # seqs below next_seq are already stored or stale
+        for b in sorted(x for x in self.buffer if lo <= x < seq) + [seq]:
+            if lo < b:
+                self.given_up.append((lo, b))
+            lo = b + 1
         self._kick()
 
     # --- processing (called in seq order only) ------------------------------------------------
@@ -148,10 +153,18 @@ class Session:
                 return ledger.money_event(self, ev, seq, t)
             if typ == "ANALYST_VERDICT":
                 ledger.verdict(self, ev)
+            if typ == "SESSION_END":
+                asyncio.get_running_loop().call_later(CLEANUP_AFTER_S, self._free)
             return ACK
         finally:
             self.history.append((ev, t))
             self.by_seq[seq] = ev
+
+
+    def _free(self):
+        """Drop working state; `stored` and accounts stay so late duplicates still replay."""
+        self._cancel_gap()
+        self.buffer, self.history, self.by_seq, self.holds = {}, [], {}, {}
 
 
 async def handle(ev):

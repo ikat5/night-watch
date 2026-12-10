@@ -147,3 +147,109 @@ def test_validator_grounding_and_repair():
         compiler.normalize(dict(raw, when={"fact": "event.amount", "op": "gte", "value": 999}), text)
     with pytest.raises(compiler.CompileError):
         compiler.normalize(dict(raw, then={"decision": "BLOCK", "reason": "NONE"}), text)
+
+
+def test_validator_whole_float_single_value_becomes_int():
+    text = "Hold it when the amount is 50000 Taka or is one of these: 7."
+    for op in ("eq", "neq"):
+        got = compiler._check_value(op, 50000.0, text, compiler._digits(text))
+        assert got == 50000 and type(got) is int
+    assert compiler._check_value("in", [7.0], text, compiler._digits(text)) == [7]
+
+
+# --- features not covered above (RL §2 Features, keywords.FEATURES desc) -----------------------------
+
+def cash(acct="A-1", amount=100, agent="G-1", cid="C-1", memo=None):
+    e = {"type": "MFS_CASHOUT", "account_id": acct, "amount": amount, "agent_id": agent,
+         "customer": customer(cid)}
+    if memo is not None:
+        e["memo"] = memo
+    return e
+
+
+def card(amount=100, card_id="K-1", acct="A-1"):
+    return {"type": "CARD_TXN", "account_id": acct, "amount": amount, "card_id": card_id,
+            "customer": customer(), "merchant": {"id": "M-1", "category": "x", "country": "BD"},
+            "entry_mode": "ONLINE"}
+
+
+def test_account_cashout_features():
+    hist = [(cash(agent="G-1", amount=500), at(0)), (cash(agent="G-2", amount=900), at(40)),
+            (cash(acct="A-2", agent="G-9", amount=9999), at(45)), (cash(agent="G-1", amount=300), at(50))]
+    # agents_90m: distinct agents of the same account, this cash-out included if it is one
+    assert compute_feature("f.agents_90m", cash(agent="G-3"), at(55), hist) == 3
+    assert compute_feature("f.agents_90m", tr(), at(55), hist) == 2
+    assert compute_feature("f.cashouts_10m", cash(), at(55), hist) == 1        # same ACCOUNT only
+    assert compute_feature("f.cash_count_60m", cash(), at(55), hist) == 4      # same CUSTOMER (A-2 is C-1 too)
+    assert compute_feature("f.cash_max_45m", cash(), at(55), hist) == 900      # 00:00 is out, A-2 excluded
+    assert compute_feature("f.cash_max_45m", cash(), at(55), []) is None
+
+
+def test_customer_features():
+    hist = [(tr(amount=100), at(0)), (login(True), at(1)), (tr(amount=250, acct="A-2"), at(2)),
+            (tr(amount=7, cid="C-2", acct="A-3"), at(3)),
+            ({"type": "PASSWORD_RESET", "customer": customer(), "method": "OTP"}, at(4)),
+            ({"type": "PASSWORD_RESET", "customer": customer(), "method": "BRANCH"}, at(5)),
+            ({"type": "DEVICE_CHANGE", "customer": customer(), "old_device_id": "D-1",
+              "new_device_id": "D-9"}, at(6))]
+    cur = tr()
+    assert compute_feature("f.cust_amt_60m", cur, at(10), hist) == 350        # logins have no amount
+    assert compute_feature("f.last_reset_method", cur, at(10), hist) == "BRANCH"
+    assert compute_feature("f.last_reset_method", cur, at(10), hist[:3]) is None
+    assert compute_feature("f.new_device", cur, at(10), hist) == "D-9"
+    assert compute_feature("f.mins_since_device_change", cur, at(10), hist) == 4
+
+
+def test_card_features():
+    hist = [(card(900), at(0)), (card(50), at(80)), (card(100, card_id="K-2"), at(85)),
+            (card(101), at(92)), (card(100), at(95))]
+    cur = card(300)
+    assert compute_feature("f.card_max_30m", cur, at(100), hist) == 101       # earlier only
+    assert compute_feature("f.card_max_120m", cur, at(100), hist) == 900      # this one included
+    assert compute_feature("f.card_max_120m", card(2000), at(100), hist) == 2000
+    assert compute_feature("f.card_max_30m", cur, at(100), []) is None
+    assert compute_feature("f.small_card_10m", cur, at(100), hist) == 1       # 100 counts, 101 does not
+    assert compute_feature("f.card_count_10m", cur, at(100), hist) == 2
+    for f in ("f.card_30m", "f.card_max_120m", "f.small_card_10m"):
+        assert compute_feature(f, tr(), at(100), hist) is None                # no card_id on a transfer
+
+
+def test_device_features():
+    hist = [(tr(amount=10000), at(0)), (tr(amount=9999), at(1)), (cash(amount=50000), at(2)),
+            (tr(amount=20000, device="D-2"), at(3)), (login(True, cid="C-2"), at(4)),
+            (login(True, cid="C-3", device="D-2"), at(5)), (tr(cid="C-1"), at(6))]
+    cur = tr()
+    assert compute_feature("f.dev_big_60m", cur, at(10), hist) == 1           # cash-outs carry no device
+    assert compute_feature("f.dev_people_60m", cur, at(10), hist) == 2        # C-1, C-2 on D-1
+    assert compute_feature("f.dev_big_60m", card(), at(10), hist) is None
+    assert compute_feature("f.dev_people_60m", cash(), at(10), hist) is None
+
+
+def test_memo_features():
+    hist = [(tr(memo="a"), at(1)), (cash(memo="b"), at(2))]
+    cur = tr()
+    assert compute_feature("f.last_memo", cur, at(5), hist) == "a"
+    assert compute_feature("f.last_out_memo", cur, at(5), hist) == "b"
+    assert compute_feature("f.last_memo", cur, at(5), hist + [(tr(memo=""), at(3))]) == ""
+    assert compute_feature("f.last_out_memo", cur, at(5), hist + [(cash(), at(3))]) is None
+    assert compute_feature("f.last_memo", cur, at(5), [(tr(memo="x", acct="A-2"), at(1))]) is None
+
+
+def test_builtins_missing_cases():
+    c = card(500)
+    r = Resolver(c, at(12), [], 1000, set())
+    assert r("txn.geo_is_home") is None                       # CARD_TXN carries no geo
+    assert r("account.balance") == 1000 and r("txn.amount_pct_of_monthly_avg") == 1
+    for f in ("counterparty.is_new", "counterparty.first_seen_days", "counterparty.confirmed_fraud",
+              "counterparty.mins_since_beneficiary_add"):
+        assert r(f) is None                                   # transfers only
+    t = tr(first_seen=None)
+    t["geo"] = "Dhaka"
+    r = Resolver(t, at(12), [], 1000, set())
+    assert r("counterparty.is_new") is True and r("counterparty.first_seen_days") is None
+    assert r("counterparty.confirmed_fraud") is False and r("counterparty.mins_since_beneficiary_add") is None
+    assert r("txn.geo_is_home") is False
+    r = Resolver(login(True), at(12), [], 1000, set())
+    for f in ("account.balance", "txn.hour", "txn.geo_is_home", "txn.amount_pct_of_monthly_avg",
+              "counterparty.is_new"):
+        assert r(f) is None                                   # money-out events only

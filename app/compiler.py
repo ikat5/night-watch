@@ -88,7 +88,7 @@ def _check_value(op, v, text, digits):
             raise CompileError(f"string {e!r} not in text")
     if isinstance(v, list):
         return [int(e) if type(e) is float else e for e in v]
-    return v
+    return int(v) if type(v) is float else v
 
 
 def _check_cond(c, text, digits, depth=1):
@@ -268,14 +268,16 @@ async def compile_ruleset(rs):
     enabled = [r for r in rs.get("rules", []) if isinstance(r, dict) and r.get("enabled") is True
                and isinstance(r.get("text"), str)]
     deadline = asyncio.get_running_loop().time() + COMPILE_BUDGET_S
-    results = await asyncio.gather(*(compile_text(r["text"], deadline) for r in enabled),
-                                   return_exceptions=True)
+    tasks = [asyncio.ensure_future(compile_text(r["text"], deadline)) for r in enabled]
+    if tasks:  # hard cap: a slow LLM must never hold the seq queue past the 8 s answer limit
+        await asyncio.wait(tasks, timeout=COMPILE_BUDGET_S)
     rules, failed = [], 0
-    for r, res in zip(enabled, results):
-        if isinstance(res, BaseException):
+    for r, t in zip(enabled, tasks):
+        if not t.done() or t.cancelled() or t.exception() is not None:
+            t.cancel()  # the shared compile keeps running (shielded) and fills the cache later
             failed += 1
             continue
-        rules.append({"id": r["id"], "priority": r["priority"], "enabled": True, **res})
+        rules.append({"id": r["id"], "priority": r["priority"], "enabled": True, **t.result()})
     return {"version": rs.get("version"), "default": default, "rules": rules}, failed
 
 

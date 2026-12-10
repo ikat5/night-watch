@@ -467,3 +467,164 @@ def test_confirmed_fraud_payee():
     assert a["decision"] == "APPROVE" and a["facts"] == {"counterparty.confirmed_fraud": False}
     assert b["decision"] == "DECLINE" and b["facts"] == {"counterparty.confirmed_fraud": True}
     assert d["decision"] == "APPROVE"
+
+
+def test_verdict_edge_cases():
+    hold = rule("T-ve-h", {"fact": "event.amount", "op": "gte", "value": 15000}, "HOLD", rid="R-H")
+    dec = rule("T-ve-d", {"fact": "event.amount", "op": "eq", "value": 7777}, "DECLINE", rid="R-D")
+    n = Night(accounts=(("A-1", "C-1", 80000), ("A-2", "C-2", 0)), rules=[hold, dec], cap=1)
+
+    async def go(c):
+        await post(c, n.start)
+        o = [await post(c, n.transfer(1, 100)),                                # seq2 APPROVE
+             await post(c, n.transfer(2, 7777)),                               # seq3 DECLINE
+             await post(c, n.transfer(3, 15000, payee="A-2", rail="INTERNAL")),  # seq4 HOLD
+             await post(c, n.transfer(4, 15000, payee="X-2")),                 # seq5 capacity APPROVE
+             await post(c, n.login(5, True))]                                  # seq6
+        v = [await post(c, n.ev("ANALYST_VERDICT", 6, ref_seq=2, verdict="FRAUD")),
+             await post(c, n.ev("ANALYST_VERDICT", 7, ref_seq=3, verdict="FRAUD")),
+             await post(c, n.ev("ANALYST_VERDICT", 8, ref_seq=5, verdict="LEGIT")),
+             await post(c, n.ev("ANALYST_VERDICT", 9, ref_seq=6, verdict="FRAUD"))]
+        mid = await post(c, n.transfer(10, 1, payee="X-3"))
+        v.append(await post(c, n.ev("ANALYST_VERDICT", 11, ref_seq=4, verdict="FRAUD")))
+        return o, v, mid, await post(c, n.transfer(12, 1, payee="X-3")), \
+            await post(c, n.transfer(13, 1, account="A-2", cid="C-2"))
+    o, v, mid, after, a2 = run(go)
+    assert [b["decision"] for _, b in o[:4]] == ["APPROVE", "DECLINE", "HOLD", "APPROVE"]
+    assert o[3][1]["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"] and o[3][1]["balance_after"] == 49900
+    assert v == [(200, ACK)] * 5
+    assert mid[1]["balance_after"] == 49899      # verdicts on APPROVE/DECLINE/capacity/LOGIN change nothing
+    assert after[1]["balance_after"] == 64898    # INTERNAL HOLD then FRAUD: sender refunded
+    assert a2[1]["reason_codes"] == ["INSUFFICIENT_FUNDS"] and a2[1]["balance_after"] == 0  # receiver not credited
+
+
+def test_verdict_on_given_up_seq_and_huge_seq():
+    n = Night(gap_ms=50)
+
+    async def go(c):
+        await post(c, n.start)
+        n.transfer(1, 1000)                                   # seq 2 lost
+        r3 = await post(c, n.transfer(2, 2000))
+        v = await post(c, n.ev("ANALYST_VERDICT", 3, ref_seq=2, verdict="FRAUD"))
+        t5 = await post(c, n.transfer(4, 1))
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        big = await post(c, n.transfer(5, 1, seq=10**12))     # one huge gap must not hang the loop
+        return r3, v, t5, big, loop.time() - t0, await post(c, n.transfer(6, 1, seq=10**9))
+    r3, v, t5, big, waited, stale = run(go)
+    assert r3[1]["balance_after"] == 78000 and v == (200, ACK) and t5[1]["balance_after"] == 77999
+    assert big[0] == 200 and big[1]["balance_after"] == 77998 and waited < 1.0
+    assert stale == (409, {"error": "STALE_SEQ"})
+
+
+def test_internal_to_own_account_and_capacity_zero():
+    r = rule("T-cap0", {"fact": "event.amount", "op": "gte", "value": 1}, "HOLD", "MULE_ACTIVITY", rid="R-0")
+    n = Night(rules=[r], cap=0)
+
+    async def go(c):
+        await post(c, n.start)
+        own = await post(c, n.transfer(1, 100, payee="A-1", rail="INTERNAL"))
+        return own, await post(c, n.transfer(2, 100))
+    own, (_, b) = run(go)
+    assert own == (400, {"error": "INVALID_FIELD"})
+    assert b["decision"] == "APPROVE" and b["reason_codes"] == ["HOLD_CAPACITY_EXCEEDED"]
+    assert b["matched_rules"] == ["R-0"] and b["balance_after"] == 79900
+
+
+def test_forced_exception_is_json_not_500(monkeypatch):
+    import app.main
+
+    async def boom(_ev):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(app.main, "handle", boom)
+    s, b = run(lambda c: post(c, Night().start))
+    assert (s, b) == (400, {"error": "INVALID_FIELD"})
+
+
+def test_slow_compile_is_capped(monkeypatch):
+    from app import compiler as comp
+    cached = rule("T-slow-ok", {"fact": "event.amount", "op": "gte", "value": 1}, "HOLD", rid="R-OK")
+    slow = {"id": "R-SLOW", "priority": 1, "enabled": True, "text": "slow text never cached"}
+
+    async def slow_llm(text, timeout):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(comp, "_llm", slow_llm)
+    monkeypatch.setattr(comp, "COMPILE_BUDGET_S", 0.6)
+    n = Night(rules=[cached, slow])
+    upd = {"version": "2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": [slow]}
+
+    async def go(c):
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        start = await post(c, n.start)
+        took = loop.time() - t0
+        u = await post(c, n.ev("RULES_UPDATE", 1, rules=upd))
+        return start, took, u, await post(c, n.transfer(2, 100))
+    start, took, u, (_, b) = run(go)
+    assert start == (200, ACK) and took < 1.5 and u == (200, ACK)
+    assert b["matched_rules"] == ["R-OK"]   # SESSION_START kept the rule that compiled; update kept it
+
+
+def test_session_cleanup_keeps_stored(monkeypatch):
+    from app import session as sess
+    monkeypatch.setattr(sess, "CLEANUP_AFTER_S", 0.05)
+    n = Night()
+
+    async def go(c):
+        await post(c, n.start)
+        t = n.transfer(1, 100)
+        first = await c.post("/decide", content=json.dumps(t))
+        end = n.ev("SESSION_END", 2)
+        await post(c, end)
+        await asyncio.sleep(0.15)
+        s = sess.sessions[n.sid]
+        freed = (s.history, s.by_seq, s.holds, s.buffer)
+        again = await c.post("/decide", content=json.dumps(t))
+        return first, again, freed, await post(c, end)
+    first, again, freed, end2 = run(go)
+    assert freed == ([], {}, {}, {})
+    assert again.status_code == 200 and again.content == first.content
+    assert end2 == (200, ACK)
+
+
+def test_fuzz_never_500():
+    import random
+    rnd = random.Random(7)
+    n = Night(gap_ms=20)
+    base = [n.start] + _valid_events(n)
+    junk = [None, True, -1, 0, 2**70, 1.5, "", "x" * 300, [], {}, [1, {"a": None}], "NaN", "\u0000"]
+
+    def mutate(e):
+        e = json.loads(json.dumps(e))
+        for _ in range(rnd.randint(1, 3)):
+            obj, keys = e, []
+            while isinstance(obj, dict) and obj and rnd.random() < 0.6:
+                k = rnd.choice(list(obj))
+                keys.append(k)
+                if not isinstance(obj[k], dict):
+                    break
+                obj = obj[k]
+            if not keys:
+                e[rnd.choice(["extra", "seq", "type", "session_id"])] = rnd.choice(junk)
+                continue
+            parent = e
+            for k in keys[:-1]:
+                parent = parent[k]
+            if rnd.random() < 0.3:
+                parent.pop(keys[-1], None)
+            else:
+                parent[keys[-1]] = rnd.choice(junk)
+        return json.dumps(e)
+
+    raw = [b"", b"{", b"[]", b"null", b"\xff\xfe", b'{"a": NaN}', b"[" * 5000 + b"]" * 5000, b'"s"', b"1e999"]
+    bodies = raw + [mutate(rnd.choice(base)) for _ in range(500)]
+
+    async def go(c):
+        await post(c, n.start)
+        out = []
+        for i in range(0, len(bodies), 50):  # concurrent batches; buffered seqs resolve via the gap timer
+            rs = await asyncio.gather(*(c.post("/decide", content=b) for b in bodies[i:i + 50]))
+            out += [(r.status_code, r.json()) for r in rs]
+        return out
+    out = run(go)
+    assert all(s in (200, 400, 409) and isinstance(b, dict) for s, b in out)
