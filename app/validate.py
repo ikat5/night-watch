@@ -202,7 +202,7 @@ def validate(ev, sessions):
         if not isinstance(ev, dict):
             raise Invalid("MALFORMED_JSON")
         _str(ev, "session_id")
-        _int(ev, "seq", 1)
+        seq = _int(ev, "seq", 1)
         t = _str(ev, "type")
         ts = _ts(ev, "ts")
         ra = _ts(ev, "received_at")
@@ -213,6 +213,8 @@ def validate(ev, sessions):
         session = sessions.get(ev["session_id"])
         if t != "SESSION_START" and session is None:
             raise Invalid("UNKNOWN_SESSION")
+        if (t == "SESSION_START") != (seq == 1):
+            raise Invalid("INVALID_FIELD")
         _type_fields(ev, t)
         if session is not None:
             _accounts(ev, t, session)
