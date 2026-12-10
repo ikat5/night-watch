@@ -8,11 +8,35 @@ Real-time fraud rule engine for the RUET CSE Fest 2K27 Byte City AI Hackathon (M
 - Tickets, built in order: [TICKETS.md](TICKETS.md) (also GitHub issues NW-01…NW-53)
 - Practice night fixture: `tests/fixtures/night_0.json`
 
-## Run (once Phase 1 is built)
+## Run
 
 ```bash
-pip install -r requirements.txt
-cp .env.example .env   # set LLM_API_KEY
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
-python tests/runner.py --night tests/fixtures/night_0.json
+python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+cp .env.example .env   # set LLM_API_KEY (DeepSeek, OpenAI-compatible)
+.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
+
+## Test
+
+```bash
+.venv/bin/python -m pytest -q              # offline: API gates P1-P9, operators, features, validator
+.venv/bin/python -m pytest -q -m live      # live LLM compile goldens (needs LLM_API_KEY)
+.venv/bin/python tests/runner.py --night tests/fixtures/night_0.json   # against a running server
+```
+
+## Layout
+
+| File | Role |
+|---|---|
+| `app/main.py` | HTTP layer: `/health`, `/decide`, raw JSON parsing, 1 MB cap, never 500 |
+| `app/validate.py` | 400 error codes, in spec order |
+| `app/session.py` | Per-session state, idempotency, reorder buffer, gap timer |
+| `app/ledger.py` | Decision pipeline (PS §10.2), holds, capacity, freeze, verdicts, INTERNAL |
+| `app/rules.py` | Operators, rule order, combine, facts echo |
+| `app/features.py` | `event.*` paths, built-in facts, all `f.*` features |
+| `app/keywords.py` | Single keyword table (feeds both the engine and the LLM prompt) |
+| `app/compiler.py` | LLM rule compiler, validator, cache (`fixtures/compiled.json` seed) |
+
+## Deploy
+
+`Dockerfile` runs one uvicorn worker on `$PORT`. Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, `LLM_MODEL`) as host secrets; never commit `.env`.

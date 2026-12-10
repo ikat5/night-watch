@@ -1,0 +1,166 @@
+"""Per-night state, ordering, idempotency and gap handling (PS §6, §8.4)."""
+import asyncio
+import json
+import logging
+
+from . import compiler, ledger
+from .keywords import MONEY_IN, MONEY_OUT
+from .validate import parse_ts, validate
+
+log = logging.getLogger("nightwatch.session")
+ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
+FORCE_AFTER_S = 6.5   # a waiting request forces give-up of missing seqs so it answers in < 8 s
+ANSWER_LIMIT_S = 7.6
+
+sessions = {}
+
+
+def dumps(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def err(status, code):
+    return status, dumps({"error": code})
+
+
+def payload_key(ev):
+    """Duplicate identity: the whole event except received_at (assumption A3)."""
+    return json.dumps({k: v for k, v in ev.items() if k != "received_at"},
+                      sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+class Session:
+    def __init__(self, sid, config):
+        self.sid = sid
+        self.accounts = {a["account_id"]: ledger.Account(a["customer_id"], a["balance"])
+                         for a in config["accounts"]}
+        self.hold_capacity = config["hold_capacity_per_hour"]
+        self.gap_timeout = config["gap_timeout_ms"] / 1000
+        self.ruleset = {"default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []}
+        self.next_seq = 1
+        self.stored = {}      # seq -> (payload_key, status, body bytes)
+        self.buffer = {}      # seq -> (payload_key, event, future)
+        self.given_up = set()
+        self.history = []     # (event, ts) in seq order
+        self.by_seq = {}      # seq -> processed event
+        self.holds = {}       # seq -> Hold (final HOLDs only)
+        self.hold_used = {}   # (date, hour) -> holds used
+        self.fraud_payees = set()
+        self._drain_task = None
+        self._gap_task = None
+
+    # --- arrival ---------------------------------------------------------------------------
+    async def submit(self, seq, key, ev):
+        hit = self.stored.get(seq)
+        if hit is not None:
+            return (hit[1], hit[2]) if hit[0] == key else err(409, "PAYLOAD_MISMATCH")
+        pending = self.buffer.get(seq)
+        if pending is not None:
+            if pending[0] != key:
+                return err(409, "PAYLOAD_MISMATCH")
+            return await self._await(pending[2], seq)
+        if seq in self.given_up or seq < self.next_seq:
+            return err(409, "STALE_SEQ")
+        fut = asyncio.get_running_loop().create_future()
+        self.buffer[seq] = (key, ev, fut)
+        self._kick()
+        return await self._await(fut, seq)
+
+    async def _await(self, fut, seq):
+        try:
+            return await asyncio.wait_for(asyncio.shield(fut), FORCE_AFTER_S)
+        except asyncio.TimeoutError:
+            self._give_up_below(seq)
+            return await asyncio.wait_for(asyncio.shield(fut), ANSWER_LIMIT_S - FORCE_AFTER_S)
+
+    # --- ordering --------------------------------------------------------------------------
+    def _kick(self):
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = asyncio.ensure_future(self._drain())
+
+    async def _drain(self):
+        while True:
+            while self.next_seq in self.given_up:
+                self.next_seq += 1
+            item = self.buffer.get(self.next_seq)
+            if item is None:
+                break
+            self._cancel_gap()
+            seq = self.next_seq
+            key, ev, fut = item
+            try:
+                status, body = 200, dumps(await self._process(ev, seq))
+            except Exception:  # never leave a request unanswered
+                log.exception("processing failed seq=%s", seq)
+                status, body = 200, dumps(ACK)
+            self.stored[seq] = (key, status, body)
+            del self.buffer[seq]
+            self.next_seq = seq + 1
+            if not fut.done():
+                fut.set_result((status, body))
+        if self.buffer:
+            self._arm_gap()
+
+    def _arm_gap(self):
+        """Assumption A2: wait gap_timeout once, then give up every missing seq below the lowest buffered."""
+        if self._gap_task is None or self._gap_task.done():
+            self._gap_task = asyncio.ensure_future(self._gap_wait(self.next_seq))
+
+    def _cancel_gap(self):
+        if self._gap_task is not None and not self._gap_task.done():
+            self._gap_task.cancel()
+        self._gap_task = None
+
+    async def _gap_wait(self, blocked_seq):
+        await asyncio.sleep(self.gap_timeout)
+        self._gap_task = None
+        if not self.buffer or self.next_seq in self.buffer:
+            return
+        if self.next_seq == blocked_seq:
+            self._give_up_below(min(self.buffer))
+        else:  # the queue moved and blocked on a new gap: wait for that one too
+            self._arm_gap()
+
+    def _give_up_below(self, seq):
+        for s in range(self.next_seq, seq):
+            if s not in self.buffer and s not in self.stored:
+                self.given_up.add(s)
+        self._kick()
+
+    # --- processing (called in seq order only) ------------------------------------------------
+    async def _process(self, ev, seq):
+        t = parse_ts(ev["ts"])
+        typ = ev["type"]
+        try:
+            if typ == "SESSION_START":
+                self.ruleset, failed = await compiler.compile_ruleset(ev["config"]["rules"])
+                if failed:
+                    log.warning("session %s: %d rule(s) failed to compile", self.sid, failed)
+                return ACK
+            if typ == "RULES_UPDATE":
+                new, failed = await compiler.compile_ruleset(ev["rules"])
+                if failed and not new["rules"]:
+                    log.warning("session %s: update failed to compile, keeping previous rules", self.sid)
+                else:
+                    self.ruleset = new
+                return ACK
+            if typ in MONEY_IN or typ in MONEY_OUT:
+                return ledger.money_event(self, ev, seq, t)
+            if typ == "ANALYST_VERDICT":
+                ledger.verdict(self, ev)
+            return ACK
+        finally:
+            self.history.append((ev, t))
+            self.by_seq[seq] = ev
+
+
+async def handle(ev):
+    """Return (status, body bytes) for one parsed request body."""
+    code = validate(ev, sessions)
+    if code:
+        return err(400, code)
+    sid = ev["session_id"]
+    if sid not in sessions:  # only SESSION_START passes validation without a session
+        # no await between the check and the insert, so concurrent starts create one session
+        sessions[sid] = Session(sid, ev["config"])
+    return await sessions[sid].submit(ev["seq"], payload_key(ev), ev)
